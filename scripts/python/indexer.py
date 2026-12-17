@@ -169,7 +169,8 @@ def insert_terms(conn: Any, df_map: defaultdict, page_count: int) -> dict:
         idf = math.log(1.0 + ((page_count - df + 0.5) / (df + 0.5)))
         term_rows.append((term, df, idf))
 
-    cursor = conn.cursor()
+    # cursor = conn.cursor()
+    cursor = conn.cursor(dictionary=True)
     try:
         cursor.executemany(
             "INSERT INTO terms (term, doc_freq, idf) VALUES (%s, %s, %s)",
