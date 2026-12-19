@@ -9,12 +9,15 @@
     "test:js": "node --test tests/search_utils.test.js",
     "test:py": "python3 -m unittest discover -s tests/test_helpers -p 'test_*.py'",
     "test": "npm run test:js && npm run test:py",
+    "semantic-index": "node scripts/node/build_embeddings.js",
     "crawl-index": "bash scripts/run_crawl_index.sh",
     "pipeline": "bash scripts/run_pipeline.sh"
   },
   "dependencies": {
+    "@huggingface/transformers": "^4.3.2",
     "cors": "^2.8.6",
     "express": "^4.22.1",
+    "hnswlib-node": "^3.0.0",
     "mysql2": "^3.15.2"
   },
   "devDependencies": {

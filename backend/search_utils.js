@@ -455,6 +455,55 @@ function computePositionalSignals(queryTerms, positionsByTerm) {
   };
 }
 
+function reciprocalRankFusion(bm25Results, semanticResults, candidateLimit = 100, rankConstant = 60) {
+  const rankings = new Map();
+  const getId = (result) => result.id ?? result.page_id;
+
+  bm25Results.slice(0, candidateLimit).forEach((result, index) => {
+    const id = getId(result);
+    rankings.set(String(id), {
+      id,
+      bm25Rank: index + 1,
+      semanticRank: null,
+    });
+  });
+
+  let semanticRank = 0;
+  const seenSemantic = new Set();
+  for (const result of semanticResults) {
+    const id = getId(result);
+    const key = String(id);
+    if (seenSemantic.has(key)) continue;
+    seenSemantic.add(key);
+
+    semanticRank += 1;
+    const ranking = rankings.get(key) || {
+      id,
+      bm25Rank: null,
+      semanticRank: null,
+    };
+    ranking.semanticRank = semanticRank;
+    rankings.set(key, ranking);
+  }
+
+  return [...rankings.values()]
+    .map((ranking) => ({
+      id: ranking.id,
+      bm25_rank: ranking.bm25Rank,
+      semantic_rank: ranking.semanticRank,
+      score: (
+        (ranking.bm25Rank === null ? 0 : 1 / (rankConstant + ranking.bm25Rank))
+        + (ranking.semanticRank === null ? 0 : 1 / (rankConstant + ranking.semanticRank))
+      ),
+    }))
+    .sort((left, right) => (
+      right.score - left.score
+      || (left.bm25_rank || Infinity) - (right.bm25_rank || Infinity)
+      || (left.semantic_rank || Infinity) - (right.semantic_rank || Infinity)
+      || String(left.id).localeCompare(String(right.id))
+    ));
+}
+
 module.exports = {
   STOPWORDS,
   tokenize,
@@ -465,4 +514,5 @@ module.exports = {
   damerauLevenshtein,
   correctTerms,
   computePositionalSignals,
+  reciprocalRankFusion,
 };

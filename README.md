@@ -9,6 +9,7 @@ This repository is designed like a production deliverable rather than a classroo
 - Spell correction and prefix suggestions backed by an in-memory lexicon
 - Health and metrics endpoints for operational visibility
 - Automated tests for the search utilities, crawler helpers, and tokenizer logic
+- Optional local passage embeddings combined with BM25 using reciprocal rank fusion
 
 
 ![Demo Image](./Demo/miniSearchEngine.png)
@@ -24,6 +25,7 @@ This repository is designed like a production deliverable rather than a classroo
 scripts/python/crawler.py   ->  MySQL crawl_frontier + pages + crawl_log + crawl_edges
 scripts/python/indexer.py   ->  MySQL terms + postings + page_rank + index_meta
 backend/server.js           ->  Express API + static UI
+scripts/node/build_embeddings.js -> local passage embedding and index build
 public/index.html           ->  Search interface
 ```
 
@@ -42,6 +44,7 @@ The search API combines multiple signals at query time:
 - Node.js 18+
 - MySQL 8+
 - Express for the API
+- Transformers.js and hnswlib-node for local semantic retrieval
 - Vanilla HTML, CSS, and JavaScript for the UI
 
 ## Repository Layout
@@ -159,6 +162,16 @@ Per-host delays are enforced by each crawler process. Coordinating those delays
 between multiple simultaneous processes and crawl metrics are not implemented
 yet.
 
+To build or refresh the optional semantic index after crawling and indexing:
+
+```bash
+npm run semantic-index
+```
+
+The first run downloads the pinned open-source model into the local model
+cache. Page text and query text stay on this machine; neither is sent to an
+external inference service.
+
 ### Option B: End-to-end pipeline
 
 ```bash
@@ -191,6 +204,17 @@ Example request:
 curl "http://localhost:3001/search?q=information%20retrieval&page=1&limit=5"
 ```
 
+BM25 remains the default. To combine its ranking with semantic passage matches:
+
+```bash
+curl "http://localhost:3001/search?q=how%20search%20engines%20rank%20documents&mode=hybrid&limit=5"
+```
+
+Hybrid mode needs a built semantic index and returns `503` if it is missing or
+unavailable; it does not silently fall back to BM25. Its candidate set is
+limited to the top 100 results from each retriever. Search diagnostics include
+the selected mode and semantic model.
+
 Example response includes:
 
 - `results` with score breakdowns
@@ -201,6 +225,7 @@ Example response includes:
 ## API Endpoints
 
 - `GET /search?q=<query>&page=1&limit=10`
+- `GET /search?q=<query>&mode=hybrid`
 - `GET /suggest?q=<prefix>`
 - `GET /stats`
 - `GET /metrics`
@@ -219,6 +244,49 @@ MiniSearch is intentionally hybrid. It does not rely on a single signal.
 6. If a query looks misspelled, the lexicon suggests a correction before ranking.
 
 The current ranking parameters are stored in `index_meta` so the API can expose them without hardcoding values in the frontend.
+
+## Local Semantic Retrieval
+
+Semantic retrieval is optional and runs locally. `npm run semantic-index`
+splits each page into 120-word passages with 30 words of overlap, creates
+384-dimensional embeddings with the pinned
+`onnx-community/all-MiniLM-L6-v2-ONNX` model (Apache-2.0), and stores passage
+text, model name/revision, and float32 vectors in MySQL. Building happens in
+staging tables; the new passage set and its metadata are published together.
+
+At query time, the API loads the active vectors into an in-memory
+`hnswlib-node` cosine index on first use, embeds the query on the same machine,
+and fuses the top 100 BM25 and semantic page rankings with reciprocal rank
+fusion. Multiple matching passages from one page count only once. The existing
+BM25 search remains unchanged unless `mode=hybrid` is requested.
+
+For the current 120-page corpus, the build produced 6,174 passages and about
+9.0 MiB of raw vector data, before MySQL and HNSW overhead. This keeps
+deployment simple—no vector database or paid API—but uses local disk for the
+model and RAM to load the vector index. Re-run `npm run semantic-index` after
+the indexed page content changes; the scheduled crawl/index job does not
+rebuild embeddings automatically. Compare the same fixed query set in both
+modes:
+
+```bash
+python scripts/python/evaluate_search.py evaluate data/search-known-item-v2.json
+python scripts/python/evaluate_search.py evaluate data/search-known-item-v2.json \
+  --api-url 'http://127.0.0.1:3001/search?mode=hybrid'
+```
+
+The automatic known-article benchmark is still only a retrieval smoke test,
+not a human relevance judgment.
+
+**Evaluation status:** the local embedding build and a direct HNSW retrieval
+smoke test have passed. The full `/search` hybrid API check and the BM25-versus-
+hybrid comparison have not been run yet, so there is no evidence that hybrid
+ranking improves quality. The benchmark task remains open in `ToDo.md`.
+
+This choice avoids adding a vector service or migrating the current local
+MariaDB setup, which does not provide the needed cosine-distance search. The
+tradeoff is one native Node dependency and an in-memory HNSW graph; reconsider
+database-backed vectors only if measured corpus size or memory use makes this
+local index impractical.
 
 ## Search Quality Evaluation
 

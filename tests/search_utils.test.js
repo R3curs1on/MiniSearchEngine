@@ -1,5 +1,11 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const { chunkPage } = require("../scripts/node/build_embeddings");
+const {
+  VECTOR_DIMENSIONS,
+  vectorFromBuffer,
+  vectorToBuffer,
+} = require("../backend/semantic_search");
 
 const {
   tokenize,
@@ -7,6 +13,7 @@ const {
   buildLexicon,
   correctTerms,
   computePositionalSignals,
+  reciprocalRankFusion,
 } = require("../backend/search_utils");
 
 test("tokenize strips stopwords and punctuation", () => {
@@ -62,4 +69,36 @@ test("positional signals reward phrase and proximity matches", () => {
 
   assert.ok(strong.phraseScore > weak.phraseScore);
   assert.ok(strong.proximityScore > weak.proximityScore);
+});
+
+test("reciprocal rank fusion combines rankings and deduplicates semantic pages", () => {
+  const fused = reciprocalRankFusion(
+    [{ id: 1 }, { id: 2 }],
+    [{ page_id: 2 }, { page_id: 3 }, { page_id: 2 }]
+  );
+
+  assert.deepEqual(fused.map((result) => result.id), [2, 1, 3]);
+  assert.equal(fused[0].bm25_rank, 2);
+  assert.equal(fused[0].semantic_rank, 1);
+  assert.equal(fused[2].semantic_rank, 2);
+});
+
+test("passage chunking keeps a 30-word overlap", () => {
+  const words = Array.from({ length: 210 }, (_, index) => `word${index}`);
+  const passages = chunkPage("Title", words.join(" "));
+
+  assert.equal(passages.length, 2);
+  assert.match(passages[0], /^Title\nword0/);
+  assert.ok(passages[0].includes("word119"));
+  assert.ok(passages[1].startsWith("Title\nword90 word91"));
+  assert.ok(passages[1].endsWith("word209"));
+});
+
+test("embedding BLOBs round-trip 384 float32 values in little-endian order", () => {
+  const vector = Array.from({ length: VECTOR_DIMENSIONS }, (_, index) => index / 10);
+  const buffer = vectorToBuffer(vector);
+
+  assert.equal(buffer.byteLength, VECTOR_DIMENSIONS * 4);
+  assert.deepEqual(vectorFromBuffer(buffer), Array.from(Float32Array.from(vector)));
+  assert.throws(() => vectorFromBuffer(Buffer.alloc(4)), /invalid byte length/);
 });

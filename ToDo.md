@@ -4,8 +4,8 @@
 
 Build a small search engine for a few hundred thousand pages across multiple sites. Keep the crawler, page store, indexer, and search API independently runnable. Prefer the existing stack and add infrastructure only when there is a specific problem it solves. Target a few weeks of part-time work without displacing DSA study time.
 
-- [ ] Keep a short design note for significant choices: what was chosen, what was rejected, and what broke.
-- [ ] Record operational limits and known gaps alongside each milestone.
+- [x] Keep a short design note for significant choices: what was chosen, what was rejected, and what broke.
+- [x] Record operational limits and known gaps alongside each milestone.
 
 ## Phase 0 - Correctness and measurement
 
@@ -87,9 +87,11 @@ Build a small search engine for a few hundred thousand pages across multiple sit
 
 ## Later - Semantic search and RAG
 
-- [ ] Add embeddings only after lexical retrieval has a measured baseline.
-- [ ] Combine semantic and BM25 result rankings with reciprocal rank fusion.
-- [ ] Evaluate hybrid retrieval against the same labelled query set.
+- [x] Inspect the current dependencies, database, and corpus; choose a local model and vector-storage option.
+- [x] Build local passage embeddings with model/revision metadata and an atomically published MySQL generation.
+- [x] Add optional hybrid search by combining BM25 and semantic page rankings with reciprocal rank fusion.
+- [x] Document that embeddings must be manually rebuilt after page content changes; the scheduled crawl/index job does not refresh them.
+- [ ] Run API smoke tests for BM25/hybrid modes and compare both against the fixed v2 benchmark; record results without claiming relevance gains until measured.
 - [ ] Add RAG last: answer from retrieved passages, cite source pages/passages, and state when sources do not support an answer.
 
 ## Infrastructure decision rule
