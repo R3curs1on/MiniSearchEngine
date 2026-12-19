@@ -93,15 +93,6 @@ def reset_crawl_tables():
     conn.close()
 
 
-def url_exists(conn, url):
-    """Check whether a URL has already been stored in the pages table."""
-    cursor = conn.cursor()
-    cursor.execute("SELECT 1 FROM pages WHERE url_hash = %s", (url_hash(url),))
-    row = cursor.fetchone()
-    cursor.close()
-    return row is not None
-
-
 def save_page(conn, url, title, text):
     """Insert or refresh a crawled page."""
     cursor = conn.cursor()
@@ -128,18 +119,28 @@ def save_page(conn, url, title, text):
 
 def save_edges(conn, source_url, links):
     """Persist crawl graph edges for a source page."""
-    if not links:
-        return
     source_hash = url_hash(source_url)
     rows = [(source_hash, url_hash(link)) for link in links]
     cursor = conn.cursor()
-    insert_query = """
-        INSERT IGNORE INTO crawl_edges (source_url_hash, target_url_hash)
-        VALUES (%s, %s)
-        """
-    cursor.executemany(insert_query, rows)
-    conn.commit()
-    cursor.close()
+    try:
+        cursor.execute(
+            "DELETE FROM crawl_edges WHERE source_url_hash = %s",
+            (source_hash,),
+        )
+        if rows:
+            cursor.executemany(
+                """
+                INSERT IGNORE INTO crawl_edges (source_url_hash, target_url_hash)
+                VALUES (%s, %s)
+                """,
+                rows,
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cursor.close()
 
 
 def log_crawl(conn, url, status):
@@ -176,9 +177,9 @@ def can_fetch(url, user_agent=USER_AGENT):
                 allow_redirects=True,
             )
             if resp.status_code in (401, 403):
-                rp.disallow_all = True
+                rp.parse(["User-agent: *", "Disallow: /"])
             elif 400 <= resp.status_code < 500:
-                rp.allow_all = True
+                rp.parse(["User-agent: *", "Allow: /"])
             elif 200 <= resp.status_code < 400:
                 rp.parse(resp.text.splitlines())
             else:
@@ -191,7 +192,7 @@ def can_fetch(url, user_agent=USER_AGENT):
 
 def is_wikipedia_url(url):
     """Return True when a URL points at the Wikipedia article namespace."""
-    host = urlparse(url).netloc.lower()
+    host = (urlparse(url).hostname or "").lower()
     return host == "wikipedia.org" or host.endswith(".wikipedia.org")
 
 
@@ -259,28 +260,106 @@ def extract_title(soup, fallback, source_url=None):
     return title or fallback
 
 
-def same_domain_links(base_url, soup):
-    """Return crawlable HTTP(S) links that stay on the source domain."""
-    base_domain = urlparse(base_url).netloc
-    links = []
-    for a in soup.find_all("a", href=True):
-        href = urljoin(base_url, a["href"])
-        parsed = urlparse(href)
-        if parsed.scheme not in ("http", "https") or parsed.netloc != base_domain:
+def normalize_url(url):
+    """Normalize a web URL for consistent queueing and deduplication."""
+    try:
+        parsed = urlparse(url.strip())
+        port = parsed.port
+        hostname = parsed.hostname
+    except (AttributeError, ValueError):
+        return None
+
+    scheme = parsed.scheme.lower()
+    hostname = (hostname or "").lower().rstrip(".")
+    if scheme not in ("http", "https") or not hostname:
+        return None
+    if parsed.username or parsed.password:
+        return None
+
+    if ":" in hostname:
+        hostname = f"[{hostname}]"
+    if port is not None and port != {"http": 80, "https": 443}[scheme]:
+        hostname = f"{hostname}:{port}"
+
+    return parsed._replace(
+        scheme=scheme,
+        netloc=hostname,
+        fragment="",
+    ).geturl()
+
+
+def normalize_allowed_domains(domains):
+    """Normalize hostnames used to limit which sites the crawler may visit."""
+    normalized = set()
+    for domain in domains:
+        hostname = str(domain).strip().lower().rstrip(".")
+        if not hostname or "/" in hostname or ":" in hostname:
+            raise ValueError(f"Invalid allowed domain: {domain!r}")
+        normalized.add(hostname)
+
+    return normalized
+
+
+def host_is_allowed(url, allowed_domains):
+    host = (urlparse(url).hostname or "").lower()
+    return any(
+        host == domain or host.endswith(f".{domain}")
+        for domain in allowed_domains
+    )
+
+
+def allowed_domain_links(base_url, soup, allowed_domains):
+    """Return normalized HTTP(S) links whose hosts are on the allowlist."""
+    links = set()
+
+    for anchor in soup.find_all("a", href=True):
+        url = normalize_url(urljoin(base_url, anchor["href"]))
+        if not url or not host_is_allowed(url, allowed_domains):
             continue
 
-        if is_wikipedia_url(base_url):
-            article_url = wikipedia_article_url(href)
-            if article_url:
-                links.append(article_url)
-            continue
+        if is_wikipedia_url(url):
+            url = wikipedia_article_url(url)
+            if not url:
+                continue
 
-        links.append(f"{parsed.scheme}://{parsed.netloc}{parsed.path}")
-    return sorted(set(links))
+        links.add(url)
+
+    return sorted(links)
 
 
-def crawl(seed_url, max_pages=200, refresh_existing=False, fresh=False, user_agent=USER_AGENT):
+def crawl(
+    seed_urls,
+    allowed_domains=None,
+    max_pages=200,
+    fresh=False,
+    user_agent=USER_AGENT,
+):
     """Crawl pages breadth-first and persist pages, logs, and link edges."""
+    normalized_seeds = []
+    for seed_url in seed_urls:
+        normalized_seed = normalize_url(seed_url)
+        if not normalized_seed:
+            raise ValueError(f"Invalid seed URL: {seed_url!r}")
+        normalized_seeds.append(normalized_seed)
+
+    if not normalized_seeds:
+        raise ValueError("At least one seed URL is required.")
+
+    if allowed_domains is None:
+        allowed_domains = {
+            urlparse(seed_url).hostname.lower()
+            for seed_url in normalized_seeds
+        }
+    else:
+        allowed_domains = normalize_allowed_domains(allowed_domains)
+
+    if not allowed_domains:
+        raise ValueError("At least one allowed domain is required.")
+
+    for seed_url in normalized_seeds:
+        if not host_is_allowed(seed_url, allowed_domains):
+            raise ValueError(f"Seed URL is outside the allowed domains: {seed_url}")
+
     setup_db()
     if fresh:
         log.info("Clearing existing crawl corpus before starting new crawl.")
@@ -288,13 +367,15 @@ def crawl(seed_url, max_pages=200, refresh_existing=False, fresh=False, user_age
     conn = get_db()
     log.info("Using User-Agent: %s", user_agent)
 
-    queue = deque([seed_url])
+    queue = deque(dict.fromkeys(normalized_seeds))
+    queued = set(queue)
     visited = set()
     domain_ts = {}
     count = 0
 
     while queue and count < max_pages:
         url = queue.popleft()
+        queued.discard(url)
         if url in visited:
             continue
         visited.add(url)
@@ -304,12 +385,7 @@ def crawl(seed_url, max_pages=200, refresh_existing=False, fresh=False, user_age
             log_crawl(conn, url, 403)
             continue
 
-        exists = url_exists(conn, url)
-        if exists and not refresh_existing:
-            log.info("Skipping already indexed URL: %s (use --refresh-existing or --fresh)", url)
-            continue
-
-        domain = urlparse(url).netloc
+        domain = urlparse(url).hostname or ""
         elapsed = time.time() - domain_ts.get(domain, 0)
         if elapsed < POLITENESS_DELAY:
             time.sleep(POLITENESS_DELAY - elapsed)
@@ -320,10 +396,19 @@ def crawl(seed_url, max_pages=200, refresh_existing=False, fresh=False, user_age
                 url,
                 timeout=REQUEST_TIMEOUT,
                 headers={"User-Agent": user_agent},
-                allow_redirects=True,
+                allow_redirects=False,
             )
             domain_ts[domain] = time.time()
             log_crawl(conn, url, resp.status_code)
+
+            if resp.is_redirect or resp.is_permanent_redirect:
+                location = resp.headers.get("Location")
+                redirect_url = normalize_url(urljoin(url, location)) if location else None
+                if redirect_url and host_is_allowed(redirect_url, allowed_domains):
+                    if redirect_url not in visited and redirect_url not in queued:
+                        queue.append(redirect_url)
+                        queued.add(redirect_url)
+                continue
 
             if resp.status_code != 200:
                 continue
@@ -340,13 +425,14 @@ def crawl(seed_url, max_pages=200, refresh_existing=False, fresh=False, user_age
                 continue
 
             save_page(conn, url, title, text)
-            links = same_domain_links(url, soup)
+            links = allowed_domain_links(url, soup, allowed_domains)
             save_edges(conn, url, links)
             count += 1
 
             for link in links:
-                if link not in visited:
+                if link not in visited and link not in queued:
                     queue.append(link)
+                    queued.add(link)
         except Exception as exc:
             log.warning("Failed %s: %s", url, exc)
             log_crawl(conn, url, 0)
@@ -357,7 +443,20 @@ def crawl(seed_url, max_pages=200, refresh_existing=False, fresh=False, user_age
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--seed", required=True, help="Starting URL to crawl")
+    parser.add_argument(
+        "--seed",
+        action="append",
+        required=True,
+        help="Starting URL; repeat this option to provide multiple seeds",
+    )
+    parser.add_argument(
+        "--allow-domain",
+        action="append",
+        help=(
+            "Allowed hostname; repeat to permit multiple domains. "
+            "Subdomains are included. Defaults to the seed hostnames."
+        ),
+    )
     parser.add_argument("--max", type=int, default=200, help="Max pages to crawl")
     parser.add_argument(
         "--user-agent",
@@ -369,10 +468,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Delete existing pages/crawl history first. Use this when switching corpora.",
     )
-    parser.add_argument(
-        "--refresh-existing",
-        action="store_true",
-        help="Re-fetch pages that already exist so titles/body/edges can be refreshed",
-    )
     args = parser.parse_args()
-    crawl(args.seed, args.max, args.refresh_existing, args.fresh, args.user_agent)
+    crawl(
+        seed_urls=args.seed,
+        allowed_domains=args.allow_domain,
+        max_pages=args.max,
+        fresh=args.fresh,
+        user_agent=args.user_agent,
+    )

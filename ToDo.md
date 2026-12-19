@@ -11,12 +11,12 @@ Build a small search engine for a few hundred thousand pages across multiple sit
 
 ### Fix known issues
 
-- [ ] Fix Python `.env` discovery: `scripts/python/db.py` currently checks `scripts/.env`, but project configuration lives at the repository root.
-- [ ] Make index rebuilds failure-safe: `scripts/python/indexer.py` currently drops live index tables before building replacements.
-- [ ] Align the Python indexer and JavaScript query tokenizer, including stopwords; add parity tests for shared query terms.
-- [ ] Add a regression test for `insert_terms()` using dictionary cursor rows; the cursor fix is already present in the implementation.
-- [ ] Surface database, index, and stats failures explicitly instead of silently returning defaults or empty-looking results.
-- [ ] Separate the recurring crawl/index job from API startup; ensure scheduled runs never use `--fresh` by default or start duplicate API servers.
+- [x] Load Python `.env` configuration from the repository root.
+- [x] Build replacement index tables separately and atomically swap them in only after a successful build.
+- [x] Share stopwords between the Python indexer and JavaScript query tokenizer, with a parity test.
+- [x] Add a regression test that `insert_terms()` reads dictionary cursor rows.
+- [x] Report database, index, and statistics failures explicitly instead of returning success-shaped defaults.
+- [x] Separate the recurring crawl/index job from API startup; preserve data by default and make fresh crawls opt-in.
 
 ### Build a quality baseline
 

@@ -54,25 +54,14 @@ function requireEnv(name) {
   return value;
 }
 
-/**
- * Convert a value into a finite number, falling back to a default when needed.
- */
-function toSafeNumber(value, fallback) {
-  const n = Number(value);
-  return Number.isFinite(n) ? n : fallback;
+function requiredNumber(rowsByKey, key) {
+  const value = rowsByKey.get(key)?.value_num;
+  const number = Number(value);
+  if (value === null || value === undefined || !Number.isFinite(number)) {
+    throw new Error(`Missing or invalid index setting: ${key}`);
+  }
+  return number;
 }
-
-const DEFAULT_RANKING_CONFIG = {
-  strategy: "bm25_field_boost_graph_pr_positional_spell",
-  k1: 1.2,
-  b: 0.75,
-  titleBoost: 2.5,
-  pageRankWeight: 0.35,
-  coverageWeight: 0.2,
-  phraseWeight: 0.9,
-  proximityWeight: 0.45,
-  avgDocLen: 200,
-};
 
 const app = express();
 const PORT = Number(process.env.PORT || 3001);
@@ -91,12 +80,12 @@ const pool = mysql.createPool({
 
 let rankingConfigCache = {
   expiresAt: 0,
-  value: { ...DEFAULT_RANKING_CONFIG },
+  value: null,
 };
 
 let lexiconCache = {
   expiresAt: 0,
-  value: buildLexicon([]),
+  value: null,
 };
 
 app.use(cors());
@@ -153,62 +142,47 @@ async function loadRankingConfig(force = false) {
   const now = Date.now();
   if (!force && rankingConfigCache.expiresAt > now) return rankingConfigCache.value;
 
-  try {
-    const [rows] = await pool.query(
-      `
-      SELECT key_name, value_num, value_text
-      FROM index_meta
-      WHERE key_name IN (
-        'ranking_strategy',
-        'bm25_k1',
-        'bm25_b',
-        'title_boost',
-        'page_rank_weight',
-        'coverage_weight',
-        'phrase_weight',
-        'proximity_weight',
-        'avg_doc_len'
-      )
-      `
-    );
+  const [rows] = await pool.query(
+    `
+    SELECT key_name, value_num, value_text
+    FROM index_meta
+    WHERE key_name IN (
+      'ranking_strategy',
+      'bm25_k1',
+      'bm25_b',
+      'title_boost',
+      'page_rank_weight',
+      'coverage_weight',
+      'phrase_weight',
+      'proximity_weight',
+      'avg_doc_len'
+    )
+    `
+  );
 
-    const map = new Map(rows.map((row) => [row.key_name, row]));
-    const config = {
-      strategy: map.get("ranking_strategy")?.value_text || DEFAULT_RANKING_CONFIG.strategy,
-      k1: toSafeNumber(map.get("bm25_k1")?.value_num, DEFAULT_RANKING_CONFIG.k1),
-      b: toSafeNumber(map.get("bm25_b")?.value_num, DEFAULT_RANKING_CONFIG.b),
-      titleBoost: toSafeNumber(map.get("title_boost")?.value_num, DEFAULT_RANKING_CONFIG.titleBoost),
-      pageRankWeight: toSafeNumber(
-        map.get("page_rank_weight")?.value_num,
-        DEFAULT_RANKING_CONFIG.pageRankWeight
-      ),
-      coverageWeight: toSafeNumber(
-        map.get("coverage_weight")?.value_num,
-        DEFAULT_RANKING_CONFIG.coverageWeight
-      ),
-      phraseWeight: toSafeNumber(
-        map.get("phrase_weight")?.value_num,
-        DEFAULT_RANKING_CONFIG.phraseWeight
-      ),
-      proximityWeight: toSafeNumber(
-        map.get("proximity_weight")?.value_num,
-        DEFAULT_RANKING_CONFIG.proximityWeight
-      ),
-      avgDocLen: Math.max(1, toSafeNumber(map.get("avg_doc_len")?.value_num, DEFAULT_RANKING_CONFIG.avgDocLen)),
-    };
-
-    rankingConfigCache = {
-      value: config,
-      expiresAt: now + 30_000,
-    };
-    return config;
-  } catch {
-    rankingConfigCache = {
-      value: { ...DEFAULT_RANKING_CONFIG },
-      expiresAt: now + 10_000,
-    };
-    return rankingConfigCache.value;
+  const map = new Map(rows.map((row) => [row.key_name, row]));
+  const strategy = map.get("ranking_strategy")?.value_text;
+  if (!strategy) {
+    throw new Error("Missing index setting: ranking_strategy");
   }
+
+  const config = {
+    strategy,
+    k1: requiredNumber(map, "bm25_k1"),
+    b: requiredNumber(map, "bm25_b"),
+    titleBoost: requiredNumber(map, "title_boost"),
+    pageRankWeight: requiredNumber(map, "page_rank_weight"),
+    coverageWeight: requiredNumber(map, "coverage_weight"),
+    phraseWeight: requiredNumber(map, "phrase_weight"),
+    proximityWeight: requiredNumber(map, "proximity_weight"),
+    avgDocLen: Math.max(1, requiredNumber(map, "avg_doc_len")),
+  };
+
+  rankingConfigCache = {
+    value: config,
+    expiresAt: now + 30_000,
+  };
+  return config;
 }
 
 /**
@@ -218,26 +192,17 @@ async function loadTermLexicon(force = false) {
   const now = Date.now();
   if (!force && lexiconCache.expiresAt > now) return lexiconCache.value;
 
-  try {
-    const [rows] = await pool.query(
-      `
-      SELECT term, doc_freq
-      FROM terms
-      ORDER BY doc_freq DESC, term ASC
-      `
-    );
-
-    lexiconCache = {
-      value: buildLexicon(rows),
-      expiresAt: now + 60_000,
-    };
-  } catch {
-    lexiconCache = {
-      value: buildLexicon([]),
-      expiresAt: now + 10_000,
-    };
-  }
-
+  const [rows] = await pool.query(
+    `
+    SELECT term, doc_freq
+    FROM terms
+    ORDER BY doc_freq DESC, term ASC
+    `
+  );
+  lexiconCache = {
+    value: buildLexicon(rows),
+    expiresAt: now + 60_000,
+  };
   return lexiconCache.value;
 }
 
@@ -247,15 +212,11 @@ async function loadTermLexicon(force = false) {
 function parsePositions(value) {
   if (!value) return { title: [], body: [] };
 
-  try {
-    const parsed = typeof value === "string" ? JSON.parse(value) : value;
-    return {
-      title: Array.isArray(parsed?.title) ? parsed.title.map(Number).filter(Number.isFinite) : [],
-      body: Array.isArray(parsed?.body) ? parsed.body.map(Number).filter(Number.isFinite) : [],
-    };
-  } catch {
-    return { title: [], body: [] };
-  }
+  const parsed = typeof value === "string" ? JSON.parse(value) : value;
+  return {
+    title: Array.isArray(parsed?.title) ? parsed.title.map(Number).filter(Number.isFinite) : [],
+    body: Array.isArray(parsed?.body) ? parsed.body.map(Number).filter(Number.isFinite) : [],
+  };
 }
 
 app.get("/health", async (_req, res) => {
@@ -287,8 +248,19 @@ app.get("/search", async (req, res) => {
   const started = Date.now();
 
   const requestedTerms = tokenize(rawQuery);
-  const ranking = await loadRankingConfig();
-  const lexicon = await loadTermLexicon();
+  let ranking;
+  let lexicon;
+  try {
+    ranking = await loadRankingConfig();
+    lexicon = await loadTermLexicon();
+  } catch (error) {
+    console.error("Search index is unavailable:", error.message);
+    return res.status(503).json({
+      error: "search_index_unavailable",
+      message: "Search is temporarily unavailable because the index could not be loaded.",
+    });
+  }
+
   const correction = correctTerms(requestedTerms, lexicon);
   const terms = correction.terms;
   const searchQuery = correction.correctedQuery || rawQuery;
@@ -463,9 +435,10 @@ app.get("/search", async (req, res) => {
       })
     );
   } catch (error) {
+    console.error("Search request failed:", error.message);
     return res.status(500).json({
       error: "search_failed",
-      message: error.message,
+      message: "The search request could not be completed.",
     });
   }
 });
@@ -476,8 +449,12 @@ app.get("/suggest", async (req, res) => {
   try {
     const lexicon = await loadTermLexicon();
     return res.json(lexicon.trie.suggest(q, 8));
-  } catch {
-    return res.json([]);
+  } catch (error) {
+    console.error("Suggestions are unavailable:", error.message);
+    return res.status(503).json({
+      error: "suggestions_unavailable",
+      message: "Suggestions are temporarily unavailable.",
+    });
   }
 });
 
@@ -499,11 +476,11 @@ app.get("/stats", async (_req, res) => {
       ranking_strategy: ranking.strategy,
       avg_doc_len: ranking.avgDocLen,
     });
-  } catch {
-    return res.json({
-      pages: 0,
-      terms: 0,
-      postings: 0,
+  } catch (error) {
+    console.error("Index statistics are unavailable:", error.message);
+    return res.status(503).json({
+      error: "stats_unavailable",
+      message: "Index statistics are temporarily unavailable.",
     });
   }
 });

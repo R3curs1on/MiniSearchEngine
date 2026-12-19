@@ -6,6 +6,7 @@ import math
 import re
 import time
 from collections import defaultdict
+from pathlib import Path
 from typing import Any
 
 from db import get_db as get_mysql_db
@@ -13,17 +14,11 @@ from db import get_db as get_mysql_db
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger(__name__)
 
-STOPWORDS = set(
-    """
-    a about above after again against all am an and any are as at be because been
-    before being below between both but by did do does doing down during each few
-    for from get got have he her here him his how i if in into is it its let me
-    more most my no nor not of off on once only or other our out over own same she
-    should so some such than that the their them then there these they this those
-    through to too under until up very was we were what when where which while who
-    whom why will with you your
-    """.split()
-)
+STOPWORDS_PATH = Path(__file__).resolve().parents[2] / "shared" / "stopwords.json"
+STOPWORDS = set(json.loads(STOPWORDS_PATH.read_text(encoding="utf-8")))
+INDEX_TABLES = ("terms", "postings", "page_rank", "index_meta")
+BUILD_SUFFIX = "_building"
+PREVIOUS_SUFFIX = "_previous"
 BM25_K1 = 1.2
 BM25_B = 0.75
 TITLE_BOOST = 2.5
@@ -42,17 +37,15 @@ def get_db() -> Any:
 
 
 def setup_index_tables(conn: Any) -> None:
-    """Rebuild the index tables from scratch before each indexing run."""
+    """Create fresh build tables without changing the tables being searched."""
     cursor = conn.cursor()
     try:
-        cursor.execute("DROP TABLE IF EXISTS postings")
-        cursor.execute("DROP TABLE IF EXISTS terms")
-        cursor.execute("DROP TABLE IF EXISTS page_rank")
-        cursor.execute("DROP TABLE IF EXISTS index_meta")
+        for table in INDEX_TABLES:
+            cursor.execute(f"DROP TABLE IF EXISTS {table}{BUILD_SUFFIX}")
 
         cursor.execute(
-            """
-            CREATE TABLE terms (
+            f"""
+            CREATE TABLE terms{BUILD_SUFFIX} (
                 id BIGINT PRIMARY KEY AUTO_INCREMENT,
                 term VARCHAR(255) NOT NULL,
                 doc_freq INT NOT NULL DEFAULT 0,
@@ -63,8 +56,8 @@ def setup_index_tables(conn: Any) -> None:
             """
         )
         cursor.execute(
-            """
-            CREATE TABLE postings (
+            f"""
+            CREATE TABLE postings{BUILD_SUFFIX} (
                 term_id BIGINT NOT NULL,
                 page_id BIGINT NOT NULL,
                 tf_title DOUBLE NOT NULL DEFAULT 0,
@@ -79,8 +72,8 @@ def setup_index_tables(conn: Any) -> None:
             """
         )
         cursor.execute(
-            """
-            CREATE TABLE page_rank (
+            f"""
+            CREATE TABLE page_rank{BUILD_SUFFIX} (
                 page_id BIGINT PRIMARY KEY,
                 score DOUBLE NOT NULL DEFAULT 0,
                 word_count INT NOT NULL DEFAULT 0,
@@ -90,8 +83,8 @@ def setup_index_tables(conn: Any) -> None:
             """
         )
         cursor.execute(
-            """
-            CREATE TABLE index_meta (
+            f"""
+            CREATE TABLE index_meta{BUILD_SUFFIX} (
                 key_name VARCHAR(64) PRIMARY KEY,
                 value_num DOUBLE NULL,
                 value_text VARCHAR(255) NULL,
@@ -99,6 +92,31 @@ def setup_index_tables(conn: Any) -> None:
             )
             """
         )
+        conn.commit()
+    finally:
+        cursor.close()
+
+
+def publish_index_tables(conn: Any) -> None:
+    """Atomically switch searches to the completed index tables."""
+    cursor = conn.cursor()
+    try:
+        for table in INDEX_TABLES:
+            cursor.execute(f"DROP TABLE IF EXISTS {table}{PREVIOUS_SUFFIX}")
+
+        cursor.execute("SHOW TABLES")
+        existing_tables = {row[0] for row in cursor.fetchall()}
+        renames = []
+        for table in INDEX_TABLES:
+            if table in existing_tables:
+                renames.append(f"{table} TO {table}{PREVIOUS_SUFFIX}")
+            renames.append(f"{table}{BUILD_SUFFIX} TO {table}")
+
+        cursor.execute("RENAME TABLE " + ", ".join(renames))
+        conn.commit()
+
+        for table in INDEX_TABLES:
+            cursor.execute(f"DROP TABLE IF EXISTS {table}{PREVIOUS_SUFFIX}")
         conn.commit()
     finally:
         cursor.close()
@@ -161,7 +179,12 @@ def build_document_maps(pages: list) -> tuple[dict, dict, defaultdict]:
     return doc_maps, doc_lens, df_map
 
 
-def insert_terms(conn: Any, df_map: defaultdict, page_count: int) -> dict:
+def insert_terms(
+    conn: Any,
+    df_map: defaultdict,
+    page_count: int,
+    table_suffix: str = BUILD_SUFFIX,
+) -> dict:
     """Insert term statistics and return a term -> id lookup map."""
     term_rows = []
     for term, pages_set in df_map.items():
@@ -169,15 +192,14 @@ def insert_terms(conn: Any, df_map: defaultdict, page_count: int) -> dict:
         idf = math.log(1.0 + ((page_count - df + 0.5) / (df + 0.5)))
         term_rows.append((term, df, idf))
 
-    # cursor = conn.cursor()
     cursor = conn.cursor(dictionary=True)
     try:
         cursor.executemany(
-            "INSERT INTO terms (term, doc_freq, idf) VALUES (%s, %s, %s)",
+            f"INSERT INTO terms{table_suffix} (term, doc_freq, idf) VALUES (%s, %s, %s)",
             term_rows,
         )
         conn.commit()
-        cursor.execute("SELECT id, term FROM terms")
+        cursor.execute(f"SELECT id, term FROM terms{table_suffix}")
         return {row["term"]: row["id"] for row in cursor.fetchall()}
     finally:
         cursor.close()
@@ -188,6 +210,7 @@ def insert_postings(
     pages: list,
     doc_maps: dict,
     term_id_map: dict,
+    table_suffix: str = BUILD_SUFFIX,
 ) -> int:
     """Write BM25 postings in batches and return the number of rows inserted."""
     postings_batch = []
@@ -227,8 +250,8 @@ def insert_postings(
 
                 if len(postings_batch) >= BATCH_SIZE:
                     cursor.executemany(
-                        """
-                        INSERT INTO postings
+                        f"""
+                        INSERT INTO postings{table_suffix}
                             (term_id, page_id, tf_title, tf_body, freq_title, freq_body, positions)
                         VALUES (%s, %s, %s, %s, %s, %s, %s)
                         """,
@@ -239,8 +262,8 @@ def insert_postings(
 
         if postings_batch:
             cursor.executemany(
-                """
-                INSERT INTO postings
+                f"""
+                INSERT INTO postings{table_suffix}
                     (term_id, page_id, tf_title, tf_body, freq_title, freq_body, positions)
                 VALUES (%s, %s, %s, %s, %s, %s, %s)
                 """,
@@ -271,11 +294,6 @@ def compute_link_page_rank(
             """
         )
         edges = cursor.fetchall()
-    except Exception:
-        log.warning("crawl_edges table missing or unreadable; falling back to zero page_rank.")
-        zeros = {pid: 0.0 for pid in page_ids}
-        counts = {pid: 0 for pid in page_ids}
-        return zeros, counts, counts
     finally:
         cursor.close()
 
@@ -327,6 +345,7 @@ def write_page_rank(
     conn: Any,
     page_ids: list,
     doc_lens: dict,
+    table_suffix: str = BUILD_SUFFIX,
 ) -> None:
     """Persist PageRank and page structure statistics."""
     pr_scores, incoming, outgoing = compute_link_page_rank(conn, page_ids)
@@ -344,8 +363,8 @@ def write_page_rank(
     cursor = conn.cursor()
     try:
         cursor.executemany(
-            """
-            INSERT INTO page_rank (page_id, score, word_count, in_links, out_links)
+            f"""
+            INSERT INTO page_rank{table_suffix} (page_id, score, word_count, in_links, out_links)
             VALUES (%s, %s, %s, %s, %s)
             """,
             page_rank_rows,
@@ -355,13 +374,13 @@ def write_page_rank(
         cursor.close()
 
 
-def upsert_index_meta(conn, rows) -> None:
+def upsert_index_meta(conn, rows, table_suffix: str = BUILD_SUFFIX) -> None:
     """Store the current ranking configuration and corpus metadata."""
     cursor = conn.cursor()
     try:
         cursor.executemany(
-            """
-            INSERT INTO index_meta (key_name, value_num, value_text)
+            f"""
+            INSERT INTO index_meta{table_suffix} (key_name, value_num, value_text)
             VALUES (%s, %s, %s)
             ON DUPLICATE KEY UPDATE
                 value_num = VALUES(value_num),
@@ -375,7 +394,7 @@ def upsert_index_meta(conn, rows) -> None:
 
 
 def build_index() -> None:
-    """Orchestrate the full reindexing pass from raw pages to search metadata."""
+    """Build a replacement index and publish it only after it is complete."""
     conn = get_db()
     try:
         setup_index_tables(conn)
@@ -384,20 +403,25 @@ def build_index() -> None:
         log.info("Total pages: %s", page_count)
 
         if page_count == 0:
-            log.warning("No pages found. Run scripts/python/crawler.py first.")
-            return
+            raise RuntimeError("No pages found. Run scripts/python/crawler.py first.")
 
         log.info("Pass 1/3: tokenizing title/body fields...")
         doc_maps, doc_lens, df_map = build_document_maps(pages)
         avg_doc_len = sum(doc_lens.values()) / page_count if page_count else 0.0
 
         log.info("Pass 2/3: inserting %s terms with BM25 IDF...", len(df_map))
-        term_id_map = insert_terms(conn, df_map, page_count)
+        term_id_map = insert_terms(conn, df_map, page_count, BUILD_SUFFIX)
 
         log.info("Pass 3/3: writing postings and graph-based page rank...")
-        written_postings = insert_postings(conn, pages, doc_maps, term_id_map)
+        written_postings = insert_postings(
+            conn,
+            pages,
+            doc_maps,
+            term_id_map,
+            BUILD_SUFFIX,
+        )
         page_ids = [page["id"] for page in pages]
-        write_page_rank(conn, page_ids, doc_lens)
+        write_page_rank(conn, page_ids, doc_lens, BUILD_SUFFIX)
 
         upsert_index_meta(
             conn,
@@ -415,8 +439,10 @@ def build_index() -> None:
                 ("ranking_strategy", None, "bm25_field_boost_graph_pr_positional_spell"),
                 ("last_index_unix", float(time.time()), None),
             ],
+            BUILD_SUFFIX,
         )
 
+        publish_index_tables(conn)
         log.info("Indexing complete. Terms=%s Postings=%s", len(df_map), written_postings)
     finally:
         conn.close()

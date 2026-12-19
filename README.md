@@ -50,7 +50,8 @@ The search API combines multiple signals at query time:
 backend/        Express API and shared search helpers
 public/         Browser UI
 scripts/python/  Crawler, indexer, and MySQL connection helpers
-scripts/         End-to-end pipeline script
+scripts/         End-to-end pipeline and crawl/index job scripts
+shared/          Data shared between Python and JavaScript
 tests/          JavaScript and Python tests
 ```
 
@@ -103,6 +104,19 @@ node backend/server.js
 
 Open `http://localhost:3001/index.html`.
 
+To crawl multiple sites, repeat `--seed` and explicitly allow each additional domain:
+
+```bash
+python3 scripts/python/crawler.py \
+  --seed https://example.com \
+  --seed https://another.example \
+  --allow-domain example.com \
+  --allow-domain another.example \
+  --max 120
+```
+
+Allowed domains include their subdomains. If `--allow-domain` is omitted, only the seed hostnames are allowed. Existing pages are fetched again so their current links can be discovered; the persistent frontier and scheduled recrawling are planned separately.
+
 ### Option B: End-to-end pipeline
 
 ```bash
@@ -112,10 +126,12 @@ npm run pipeline -- https://en.wikipedia.org/wiki/Main_Page 120
 The pipeline script:
 
 1. Crawls the seed URL
-2. Rebuilds the BM25/PageRank index
+2. Builds a replacement BM25/PageRank index without interrupting searches
 3. Starts the API and UI server
 
-By default it uses `--fresh` so switching corpora does not mix old content with the new crawl.
+The pipeline preserves existing crawl data by default. To deliberately clear it before crawling, use `FRESH_CRAWL=1 npm run pipeline -- <seed-url> <page-limit>`.
+
+For a recurring job, use `npm run crawl-index -- <seed-url> <page-limit>`. It crawls and indexes without starting another API process. It also preserves existing crawl data by default; `FRESH_CRAWL=1` is an explicit opt-in.
 
 ## Search Experience
 
@@ -153,6 +169,7 @@ Example response includes:
 MiniSearch is intentionally hybrid. It does not rely on a single signal.
 
 1. Query terms are tokenized and stopwords are removed.
+   The stopword list is shared from `shared/stopwords.json` by both the indexer and API.
 2. Each page is scored with BM25 using separate title and body term frequency.
 3. Title matches receive a configurable boost.
 4. PageRank contributes authority derived from the crawl graph.
@@ -163,7 +180,8 @@ The current ranking parameters are stored in `index_meta` so the API can expose 
 
 ## Reindexing Behavior
 
-- `scripts/python/indexer.py` drops and rebuilds the search tables on each run.
+- `scripts/python/indexer.py` builds replacement tables, then atomically renames them into place after a successful build.
+- Searches keep using the previous complete index while replacement tables are being built.
 - `pages` and crawl logs remain intact, so you can re-run the crawler and rebuild the index without losing history.
 - `index_meta` stores the current tuning values, corpus size, and the active ranking strategy.
 
@@ -176,8 +194,7 @@ npm test
 This runs:
 
 - `tests/search_utils.test.js`
-- `tests/test_indexer_tokenizer.py`
-- `tests/test_crawler_helpers.py`
+- Python tests under `tests/test_helpers/`
 
 ## Troubleshooting
 

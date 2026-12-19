@@ -3,18 +3,7 @@
  * and positional scoring.
  */
 
-const STOPWORDS = new Set([
-  "a","about","above","after","again","all","am","an","and","any","are","as",
-  "at","be","because","been","before","being","below","between","both","but",
-  "by","did","do","does","doing","down","each","few","for","from","get","got",
-  "have","he","her","here","him","his","how","i","if","in","into","is","it",
-  "its","let","me","more","most","my","no","nor","not","of","off","on","once",
-  "only","or","other","our","out","over","own","same","she","should","so",
-  "some","such","than","that","the","their","them","then","there","these",
-  "they","this","those","through","to","too","under","until","up","very","was",
-  "we","were","what","when","where","which","while","who","whom","why","will",
-  "with","you","your"
-]);
+const STOPWORDS = new Set(require("../shared/stopwords.json"));
 
 const MAX_PREFIX_SUGGESTIONS = 12;
 const SNIPPET_CONTEXT_CHARS = 80;

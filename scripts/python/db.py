@@ -13,7 +13,7 @@ except ImportError:  # pragma: no cover - exercised when the DB driver is unavai
 
 
 def load_dotenv() -> None:
-    env_path = Path(__file__).resolve().parent.parent / ".env"
+    env_path = Path(__file__).resolve().parents[2] / ".env"
     if not env_path.exists():
         return
 

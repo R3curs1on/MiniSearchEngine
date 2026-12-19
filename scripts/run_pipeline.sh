@@ -1,26 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${ROOT_DIR}"
+
 SEED_URL="${1:-https://en.wikipedia.org/wiki/Main_Page}"
 MAX_PAGES="${2:-100}"
-FRESH_FLAG="${FRESH_FLAG:---fresh}"
-PYTHON_BIN="${PYTHON_BIN:-python3}"
 
-if [[ ! -f ".env" ]]; then
-  echo "Missing .env. Copy .env.example to .env and set MySQL credentials."
-  exit 1
-fi
+bash scripts/run_crawl_index.sh "${SEED_URL}" "${MAX_PAGES}"
 
-if ! command -v "${PYTHON_BIN}" >/dev/null 2>&1; then
-  echo "Missing Python interpreter: ${PYTHON_BIN}"
-  exit 1
-fi
-
-echo "==> Crawling seed: ${SEED_URL} (max=${MAX_PAGES})"
-"${PYTHON_BIN}" scripts/python/crawler.py --seed "${SEED_URL}" --max "${MAX_PAGES}" ${FRESH_FLAG}
-
-echo "==> Building BM25 index"
-"${PYTHON_BIN}" scripts/python/indexer.py
-
-echo "==> Starting API and UI on http://localhost:3001"
+echo "==> Starting API and UI on http://localhost:${PORT:-3001}"
 node backend/server.js
