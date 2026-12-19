@@ -117,6 +117,11 @@ python3 scripts/python/crawler.py \
 
 Allowed domains include their subdomains. If `--allow-domain` is omitted, only the seed hostnames are allowed. Existing pages are fetched again so their current links can be discovered; the persistent frontier and scheduled recrawling are planned separately.
 
+URL normalization removes fragments, default ports, and known tracking
+parameters (`utm_*`, `fbclid`, `gclid`, and related click IDs). Other query
+parameters are preserved in their original order and encoding because they
+may select different page content.
+
 ### Option B: End-to-end pipeline
 
 ```bash
@@ -177,6 +182,23 @@ MiniSearch is intentionally hybrid. It does not rely on a single signal.
 6. If a query looks misspelled, the lexicon suggests a correction before ranking.
 
 The current ranking parameters are stored in `index_meta` so the API can expose them without hardcoding values in the frontend.
+
+## Search Quality Evaluation
+
+The automatic known-article benchmark samples article leads from MySQL and
+checks whether the search API finds each source article. It is a quick
+retrieval check, not a human-judged measure of overall relevance. With the
+Python environment activated, MySQL populated, the index built, and the API
+running:
+
+```bash
+python scripts/python/evaluate_search.py generate --sample-size 30
+python scripts/python/evaluate_search.py evaluate data/search-known-item.json
+```
+
+Keep the generated dataset fixed when comparing ranking changes. See
+[the evaluation guide](./docs/search-quality-evaluation.md) for what the
+metrics mean, the limitations, and when human judgments are still needed.
 
 ## Reindexing Behavior
 

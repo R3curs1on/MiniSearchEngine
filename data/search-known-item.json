@@ -1,0 +1,157 @@
+{
+  "format_version": 1,
+  "type": "known_article_retrieval",
+  "query_method": "lead sentence terms excluding title terms",
+  "queries": [
+    {
+      "query": "calendar year years millennium nd centuries",
+      "expected_url": "https://en.wikipedia.org/wiki/1713",
+      "title": "1713"
+    },
+    {
+      "query": "american music professor december april contralto",
+      "expected_url": "https://en.wikipedia.org/wiki/Florence_Jepperson_Madsen",
+      "title": "Florence Jepperson Madsen"
+    },
+    {
+      "query": "indian chess grandmaster born may",
+      "expected_url": "https://en.wikipedia.org/wiki/Gukesh_Dommaraju",
+      "title": "Gukesh Dommaraju"
+    },
+    {
+      "query": "warfare space branch defence raaf redirects",
+      "expected_url": "https://en.wikipedia.org/wiki/Royal_Australian_Air_Force",
+      "title": "Royal Australian Air Force"
+    },
+    {
+      "query": "capital city australia article",
+      "expected_url": "https://en.wikipedia.org/wiki/Canberra",
+      "title": "Canberra"
+    },
+    {
+      "query": "su mo tu th fr sa",
+      "expected_url": "https://en.wikipedia.org/wiki/December_14",
+      "title": "December 14"
+    },
+    {
+      "query": "british chivalry established coat arms monarch",
+      "expected_url": "https://en.wikipedia.org/wiki/Order_of_the_Bath",
+      "title": "Order of the Bath"
+    },
+    {
+      "query": "large congregation birds island nature reserve",
+      "expected_url": "https://en.wikipedia.org/wiki/Bird_colony",
+      "title": "Bird colony"
+    },
+    {
+      "query": "scottish sports broadcaster player obe january",
+      "expected_url": "https://en.wikipedia.org/wiki/Ian_Robertson_(rugby_union,_born_1945)",
+      "title": "Ian Robertson (rugby union, born 1945)"
+    },
+    {
+      "query": "english football club",
+      "expected_url": "https://en.wikipedia.org/wiki/1995–96_Gillingham_F.C._season",
+      "title": "1995–96 Gillingham F.C. season"
+    },
+    {
+      "query": "hindi language film see",
+      "expected_url": "https://en.wikipedia.org/wiki/December_16",
+      "title": "December 16"
+    },
+    {
+      "query": "german actress ne li october december",
+      "expected_url": "https://en.wikipedia.org/wiki/Cornelia_Froboess",
+      "title": "Cornelia Froboess"
+    },
+    {
+      "query": "military mainland italy uses see disambiguation",
+      "expected_url": "https://en.wikipedia.org/wiki/Italian_campaign_(World_War_II)",
+      "title": "Italian campaign (World War II)"
+    },
+    {
+      "query": "family birds uses see disambiguation",
+      "expected_url": "https://en.wikipedia.org/wiki/Skua",
+      "title": "Skua"
+    },
+    {
+      "query": "uses see disambiguation",
+      "expected_url": "https://en.wikipedia.org/wiki/1906",
+      "title": "1906"
+    },
+    {
+      "query": "confession faith pope painting",
+      "expected_url": "https://en.wikipedia.org/wiki/Creed_of_Pius_IV",
+      "title": "Creed of Pius IV"
+    },
+    {
+      "query": "commemoration esperanto culture book redirects",
+      "expected_url": "https://en.wikipedia.org/wiki/Zamenhof_Day",
+      "title": "Zamenhof Day"
+    },
+    {
+      "query": "british multinational aerospace defence company article",
+      "expected_url": "https://en.wikipedia.org/wiki/Rolls-Royce_Holdings",
+      "title": "Rolls-Royce Holdings"
+    },
+    {
+      "query": "district london england article",
+      "expected_url": "https://en.wikipedia.org/wiki/Hammersmith",
+      "title": "Hammersmith"
+    },
+    {
+      "query": "former state north east africa arabic",
+      "expected_url": "https://en.wikipedia.org/wiki/Sultanate_of_Darfur",
+      "title": "Sultanate of Darfur"
+    },
+    {
+      "query": "act violating laws confused crimes humanity",
+      "expected_url": "https://en.wikipedia.org/wiki/War_crime",
+      "title": "War crime"
+    },
+    {
+      "query": "species isopods isopod crustacean family hadromastacidae",
+      "expected_url": "https://en.wikipedia.org/wiki/Hadromastax_dinamoraze",
+      "title": "Hadromastax dinamoraze"
+    },
+    {
+      "query": "pouches containing confused patch",
+      "expected_url": "https://en.wikipedia.org/wiki/Caffeine_pouch",
+      "title": "Caffeine pouch"
+    },
+    {
+      "query": "military decoration confused states",
+      "expected_url": "https://en.wikipedia.org/wiki/Distinguished_Flying_Cross_(United_Kingdom)",
+      "title": "Distinguished Flying Cross (United Kingdom)"
+    },
+    {
+      "query": "uk military decoration uses see disambiguation",
+      "expected_url": "https://en.wikipedia.org/wiki/Distinguished_Service_Order",
+      "title": "Distinguished Service Order"
+    },
+    {
+      "query": "stage flying animal life article stages",
+      "expected_url": "https://en.wikipedia.org/wiki/Fledging",
+      "title": "Fledging"
+    },
+    {
+      "query": "french holocaust survivor cherkasky february december",
+      "expected_url": "https://en.wikipedia.org/wiki/Ginette_Kolinka",
+      "title": "Ginette Kolinka"
+    },
+    {
+      "query": "state trial confused united states",
+      "expected_url": "https://en.wikipedia.org/wiki/District_Court_of_Minnesota",
+      "title": "District Court of Minnesota"
+    },
+    {
+      "query": "underground company london geographic route map",
+      "expected_url": "https://en.wikipedia.org/wiki/Great_Northern,_Piccadilly_and_Brompton_Railway",
+      "title": "Great Northern, Piccadilly and Brompton Railway"
+    },
+    {
+      "query": "east germanic tribe article people",
+      "expected_url": "https://en.wikipedia.org/wiki/Vandals",
+      "title": "Vandals"
+    }
+  ]
+}

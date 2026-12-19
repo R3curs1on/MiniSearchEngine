@@ -7,7 +7,7 @@ import os
 import re
 import time
 from collections import deque
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote_plus, urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 
 import requests
@@ -23,6 +23,7 @@ REQUEST_TIMEOUT = 10
 DEFAULT_USER_AGENT = os.getenv("CRAWLER_USER_AGENT", "MiniIndexer/1.0 (+https://localhost/mini-search)")
 USER_AGENT = DEFAULT_USER_AGENT
 MAX_URL_LENGTH = 2000
+TRACKING_QUERY_PARAMS = {"fbclid", "gclid", "dclid", "msclkid", "mc_cid", "mc_eid"}
 ROBOTS_CACHE = {}
 
 
@@ -261,7 +262,7 @@ def extract_title(soup, fallback, source_url=None):
 
 
 def normalize_url(url):
-    """Normalize a web URL for consistent queueing and deduplication."""
+    """Normalize a web URL and remove known tracking parameters."""
     try:
         parsed = urlparse(url.strip())
         port = parsed.port
@@ -281,9 +282,17 @@ def normalize_url(url):
     if port is not None and port != {"http": 80, "https": 443}[scheme]:
         hostname = f"{hostname}:{port}"
 
+    query_parts = []
+    for parameter in parsed.query.split("&"):
+        name = unquote_plus(parameter.partition("=")[0]).lower()
+        if name.startswith("utm_") or name in TRACKING_QUERY_PARAMS:
+            continue
+        query_parts.append(parameter)
+
     return parsed._replace(
         scheme=scheme,
         netloc=hostname,
+        query="&".join(query_parts),
         fragment="",
     ).geturl()
 

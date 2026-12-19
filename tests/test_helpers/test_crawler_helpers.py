@@ -80,6 +80,15 @@ class CrawlerHelperTests(unittest.TestCase):
         self.assertIsNone(normalize_url("mailto:hello@example.org"))
         self.assertIsNone(normalize_url("https://[::1"))
 
+    def test_normalize_url_removes_tracking_parameters_only(self):
+        self.assertEqual(
+            normalize_url(
+                "https://Example.org/search?q=red%20fox&utm_source=mail"
+                "&page=2&FBCLID=click-id&gclid=ad-id#results"
+            ),
+            "https://example.org/search?q=red%20fox&page=2",
+        )
+
     def test_robots_http_statuses_map_to_expected_access_rules(self):
         for status, expected in ((403, False), (404, True)):
             with self.subTest(status=status):

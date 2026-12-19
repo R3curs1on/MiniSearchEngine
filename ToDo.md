@@ -20,19 +20,23 @@ Build a small search engine for a few hundred thousand pages across multiple sit
 
 ### Build a quality baseline
 
-- [ ] Create a labelled query set with relevant pages for each query.
-- [ ] Measure baseline ranking quality (for example, Precision@10 and nDCG@10) before changing retrieval.
-- [ ] Add focused tests for crawler URL policy, robots decisions, URL normalization, tokenizer parity, and index build failure behavior.
+- [x] Generate and run an automatic known-article benchmark; report Hit@10 and MRR@10. See [Search Quality Evaluation](./docs/search-quality-evaluation.md).
+- [x] Record the first known-article baseline before changing ranking: Hit@10 0.967, MRR@10 0.922. Treat it as a retrieval smoke test, not a full relevance evaluation.
+- [ ] Later, create a small human-judged query set and measure Precision@10/nDCG@10 if broader relevance evaluation is needed.
+- [x] Add focused tests for crawler URL policy, robots decisions, URL normalization, tokenizer parity, and index build failure behavior.
 
 ## Phase 1 - Multi-domain crawl foundation
 
-- [ ] Support multiple seed URLs rather than only one `--seed`.
-- [ ] Replace the implicit same-domain restriction with a configured domain allowlist; do not crawl arbitrary external links.
-- [ ] Apply allowlist checks to discovered links and redirect destinations.
-- [ ] Normalize URLs consistently (scheme/host casing, fragments, default ports, and tracking/query parameters where appropriate) before deduplication.
-- [ ] Preserve breadth-first traversal with `collections.deque`, deduplicate queued/visited URLs, and ensure already-known pages can still contribute newly discovered links.
-- [ ] Keep `robots.txt` checks and per-domain politeness delays; make limits configurable and handle request failures/retries without busy looping.
-- [ ] Add page, URL-depth, response-size, and content-type limits to reduce crawler traps and memory use.
+- [x] Support multiple seed URLs rather than only one `--seed`.
+- [x] Replace the implicit same-domain restriction with a configured domain allowlist; do not crawl arbitrary external links.
+- [x] Apply allowlist checks to discovered links and redirect destinations.
+- [x] Normalize URL scheme/host casing, fragments, and default ports before deduplication.
+- [x] Remove known tracking parameters while preserving other query parameters and their original order.
+- [x] Preserve breadth-first traversal with `collections.deque`, deduplicate queued/visited URLs, and refetch known pages so they can contribute newly discovered links.
+- [x] Keep `robots.txt` checks and per-domain politeness delays.
+- [ ] Make crawl delays/timeouts configurable and add bounded retries for transient request failures.
+- [x] Keep the existing page-count and content-type limits.
+- [ ] Add URL-depth and response-size limits to reduce crawler traps and memory use.
 - [ ] Add near-duplicate detection (SimHash) after a reliable normalized-URL crawl is in place.
 
 ## Phase 2 - Useful, bounded page extraction
