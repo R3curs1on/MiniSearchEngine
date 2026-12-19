@@ -15,11 +15,43 @@ from db import get_db
 from indexer import tokenize
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_DATASET = PROJECT_ROOT / "data" / "search-known-item.json"
+DEFAULT_DATASET = PROJECT_ROOT / "data" / "search-known-item-v2.json"
 MAX_TOP_K = 20
 MAX_QUERY_TERMS = 6
 MIN_QUERY_TERMS = 3
-SAMPLE_MULTIPLIER = 5
+SAMPLE_MULTIPLIER = 10
+BOILERPLATE_TERMS = {
+    "disambiguation",
+    "redirect",
+    "redirects",
+    "reference",
+    "references",
+    "see",
+    "uses",
+}
+MONTH_NAMES = {
+    "january",
+    "february",
+    "march",
+    "april",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+}
+WEEKDAY_NAMES = {
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+}
+CALENDAR_TERMS = MONTH_NAMES | WEEKDAY_NAMES
 
 
 def build_query(title: str, lead_text: str) -> str | None:
@@ -28,9 +60,14 @@ def build_query(title: str, lead_text: str) -> str | None:
     sentences = re.split(r"(?<=[.!?])\s+", lead_text)
 
     for sentence in sentences:
+        sentence_terms = tokenize(sentence)
+        if BOILERPLATE_TERMS.intersection(sentence_terms):
+            continue
+        if len(CALENDAR_TERMS.intersection(sentence_terms)) >= 3:
+            continue
         terms = [
             term for term in tokenize(sentence)
-            if term not in title_terms
+            if term not in title_terms and len(term) >= 3
         ][:MAX_QUERY_TERMS]
         if len(terms) >= MIN_QUERY_TERMS:
             return " ".join(terms)
@@ -49,6 +86,16 @@ def build_queries(pages: list[dict[str, Any]], sample_size: int) -> list[dict[st
         title = page.get("title") or ""
         lead_text = page.get("lead_text") or ""
         if not isinstance(url, str) or not url or url in seen_urls:
+            continue
+        normalized_title = title.strip().lower()
+        is_calendar_page = bool(
+            re.fullmatch(r"\d{3,4}", normalized_title)
+            or re.fullmatch(
+                rf"(?:{'|'.join(sorted(MONTH_NAMES))})\s+\d{{1,2}}",
+                normalized_title,
+            )
+        )
+        if "(disambiguation)" in normalized_title or is_calendar_page:
             continue
 
         query = build_query(title, lead_text)
@@ -104,9 +151,12 @@ def write_dataset(path: Path, queries: list[dict[str, str]], force: bool) -> Non
 
     path.parent.mkdir(parents=True, exist_ok=True)
     dataset = {
-        "format_version": 1,
+        "format_version": 2,
         "type": "known_article_retrieval",
-        "query_method": "lead sentence terms excluding title terms",
+        "query_method": (
+            "lead sentence terms excluding title terms, short tokens, "
+            "and table/disambiguation boilerplate"
+        ),
         "queries": queries,
     }
     path.write_text(

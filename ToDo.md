@@ -22,6 +22,9 @@ Build a small search engine for a few hundred thousand pages across multiple sit
 
 - [x] Generate and run an automatic known-article benchmark; report Hit@10 and MRR@10. See [Search Quality Evaluation](./docs/search-quality-evaluation.md).
 - [x] Record the first known-article baseline before changing ranking: Hit@10 0.967, MRR@10 0.922. Treat it as a retrieval smoke test, not a full relevance evaluation.
+- [x] Preserve benchmark v1 and generate a separate v2 that skips calendar/table and disambiguation boilerplate.
+- [x] Measure index build time/memory and search latency on the current corpus; document results and limitations in the README.
+- [ ] Repeat performance measurements after the corpus grows beyond the current 120 pages.
 - [ ] Later, create a small human-judged query set and measure Precision@10/nDCG@10 if broader relevance evaluation is needed.
 - [x] Add focused tests for crawler URL policy, robots decisions, URL normalization, tokenizer parity, and index build failure behavior.
 

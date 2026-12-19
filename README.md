@@ -230,12 +230,39 @@ running:
 
 ```bash
 python scripts/python/evaluate_search.py generate --sample-size 30
-python scripts/python/evaluate_search.py evaluate data/search-known-item.json
+python scripts/python/evaluate_search.py evaluate data/search-known-item-v2.json
 ```
 
-Keep the generated dataset fixed when comparing ranking changes. See
+The generator writes version 2 to a separate file and skips short table tokens,
+calendar pages, and disambiguation boilerplate. The original
+`data/search-known-item.json` remains version 1 and is not overwritten. Keep
+each generated dataset fixed when comparing ranking changes. See
 [the evaluation guide](./docs/search-quality-evaluation.md) for what the
 metrics mean, the limitations, and when human judgments are still needed.
+
+### Local performance snapshot
+
+Measurements on the current MySQL corpus (120 pages, 3.4 MB of body text,
+35,799 terms, 130,296 postings, and 58,321 crawl edges):
+
+| Measurement | Result |
+| --- | ---: |
+| Full index rebuild | 2.38 seconds |
+| Indexer maximum resident memory | 123.5 MiB |
+| Indexer import-only memory | 31.7 MiB |
+| Search API latency, p50 / p95 | 5 / 7 ms |
+| Search HTTP latency, v1, 60 requests | 5.73 / 12.09 ms |
+| Search HTTP latency, v2, 60 requests | 5.56 / 7.57 ms |
+| Candidate posting rows, v1 median / maximum | 184 / 325 |
+| Candidate posting rows, v2 median / maximum | 186 / 332 |
+
+These are local measurements, not production capacity claims. Both benchmark
+versions contain 30 automatically generated known-article queries; version 1
+scored Hit@10 0.967 and MRR@10 0.922, while version 2 scored 1.000 on both.
+Version 2 removes date/table and boilerplate queries, so the scores are not a
+like-for-like ranking comparison. This small corpus and query set do not
+justify index segments or candidate-retrieval changes. The indexer still loads
+the corpus into memory, so repeat these measurements as the corpus grows.
 
 ## Reindexing Behavior
 

@@ -23,17 +23,18 @@ environment activated, generate 30 queries:
 python scripts/python/evaluate_search.py generate --sample-size 30
 ```
 
-The command saves `data/search-known-item.json`. It samples in stable URL-hash
-order, takes terms from article lead text, removes stopwords and title terms,
-and uses the indexer's tokenizer. The source article URL is recorded as the
-known relevant page. The file is not overwritten unless `--force` is supplied.
-Review a few generated queries for quality, then keep the file unchanged while
-comparing ranking changes.
+The command saves version 2 to `data/search-known-item-v2.json`. It samples in
+stable URL-hash order, takes terms from article lead text, removes stopwords,
+title terms, short table tokens, calendar/date pages, and disambiguation
+boilerplate, and uses the indexer's tokenizer. The source article URL is
+recorded as the known relevant page. The output is not overwritten unless
+`--force` is supplied. Review a few generated queries for quality, then keep
+the file unchanged while comparing ranking changes.
 
 Run the saved queries against the local API:
 
 ```bash
-python scripts/python/evaluate_search.py evaluate data/search-known-item.json
+python scripts/python/evaluate_search.py evaluate data/search-known-item-v2.json
 ```
 
 Use `--top-k 10` (the default) to change the cutoff, or `--api-url` if the API
@@ -72,10 +73,17 @@ The first 30-query run reported:
 | Hit@10 | 0.967 |
 | MRR@10 | 0.922 |
 
-These are results for the generated known-article set, not overall search
-quality. The saved set at `data/search-known-item.json` contains some noisy
-queries from tables or article boilerplate, so improve query selection before
-using this score to compare ranking changes.
+Version 1 is preserved at `data/search-known-item.json` with the original
+results above. The filtered version 2 produced:
+
+| Metric | Version 2 |
+| --- | ---: |
+| Hit@10 | 1.000 |
+| MRR@10 | 1.000 |
+
+Version 2 has different queries and excludes date/table and boilerplate
+examples, so these numbers are not a like-for-like ranking improvement. Both
+are results for generated known-article sets, not overall search quality.
 
 ## Limits and the later human-judged set
 
@@ -84,7 +92,7 @@ that page. It can miss relevant alternative pages, and its queries are not
 necessarily natural user questions. Treat it as a **known-item retrieval
 smoke test**, not as a claim about overall relevance or user satisfaction. Keep
 the saved dataset fixed; create a separate file for a cleaner generator version
-so comparisons remain reproducible.
+so comparisons remain reproducible. Keep both versions fixed for future runs.
 
 Later, if ranking changes need a stronger quality claim, make a small
 human-judged set for perhaps 20-30 representative queries. Judge the top results
