@@ -140,6 +140,7 @@ class CrawlerHelperTests(unittest.TestCase):
                 timeout=2.5,
                 domain_timestamps=timestamps,
                 max_response_bytes=10,
+                request_headers={"If-None-Match": '"etag-1"'},
             )
 
         self.assertIs(result, response)
@@ -148,6 +149,10 @@ class CrawlerHelperTests(unittest.TestCase):
         self.assertEqual(sleep.call_count, 2)
         self.assertEqual(get.call_args.kwargs["timeout"], 2.5)
         self.assertTrue(get.call_args.kwargs["stream"])
+        self.assertEqual(
+            get.call_args.kwargs["headers"]["If-None-Match"],
+            '"etag-1"',
+        )
 
     def test_fetch_response_does_not_retry_permanent_http_failures(self):
         response = Mock(status_code=404)
@@ -200,6 +205,7 @@ class CrawlerHelperTests(unittest.TestCase):
         ]
 
         with (
+            patch("crawler.setup_db"),
             patch("crawler.get_db", return_value=Mock()),
             patch("crawler.enqueue_frontier_urls") as enqueue,
             patch("crawler.claim_next_url", side_effect=[frontier_item, None]),
@@ -299,6 +305,7 @@ class CrawlerHelperTests(unittest.TestCase):
         connection.cursor.return_value.lastrowid = 1
 
         with (
+            patch("crawler.setup_db"),
             patch("crawler.get_db", return_value=connection),
             patch("crawler.enqueue_frontier_urls") as enqueue,
             patch("crawler.claim_next_url", side_effect=frontier_items + [None]),
@@ -347,6 +354,7 @@ class CrawlerHelperTests(unittest.TestCase):
         )
 
         with (
+            patch("crawler.setup_db"),
             patch("crawler.get_db", return_value=connection),
             patch("crawler.enqueue_frontier_urls") as enqueue,
             patch("crawler.claim_next_url", side_effect=[frontier_item, None]),
@@ -374,6 +382,7 @@ class CrawlerHelperTests(unittest.TestCase):
         connection.commit.assert_called_once()
         cursor.execute.assert_called_once()
         self.assertIn("lease_expires_at <= CURRENT_TIMESTAMP", cursor.execute.call_args.args[0])
+        self.assertIn("'done', 'failed', 'blocked', 'skipped'", cursor.execute.call_args.args[0])
 
     def test_enqueue_frontier_urls_normalizes_urls_and_records_discovery(self):
         connection = Mock()
@@ -418,7 +427,12 @@ class CrawlerHelperTests(unittest.TestCase):
 
     def test_finish_frontier_url_requires_the_current_lease_owner(self):
         connection = Mock()
-        item = {"id": 7, "url": "https://example.org/", "lease_token": "token"}
+        item = {
+            "id": 7,
+            "url": "https://example.org/",
+            "lease_token": "token",
+            "attempt_count": 1,
+        }
         cursor = connection.cursor.return_value
         cursor.rowcount = 1
 
@@ -426,9 +440,191 @@ class CrawlerHelperTests(unittest.TestCase):
 
         self.assertEqual(
             cursor.execute.call_args.args[1],
-            ("done", 7, "token"),
+            (
+                "done",
+                None,
+                None,
+                None,
+                None,
+                crawler.SUCCESS_RECRAWL_SECONDS,
+                7,
+                "token",
+            ),
         )
         connection.commit.assert_called_once()
+
+    def test_recrawl_delay_distinguishes_success_transient_and_permanent_results(self):
+        self.assertEqual(
+            crawler.recrawl_delay("done", 1),
+            crawler.SUCCESS_RECRAWL_SECONDS,
+        )
+        self.assertEqual(crawler.recrawl_delay("failed", 1, 503), 60)
+        self.assertEqual(crawler.recrawl_delay("failed", 2, 503), 120)
+        self.assertEqual(
+            crawler.recrawl_delay("failed", 20, 503),
+            crawler.TRANSIENT_RETRY_MAX_SECONDS,
+        )
+        self.assertEqual(crawler.recrawl_delay("failed", 1, 429), 60)
+        self.assertEqual(
+            crawler.recrawl_delay("failed", 1, 404),
+            crawler.PERMANENT_RECRAWL_SECONDS,
+        )
+        self.assertEqual(
+            crawler.recrawl_delay("blocked", 1, 403),
+            crawler.PERMANENT_RECRAWL_SECONDS,
+        )
+
+    def test_crawl_uses_conditional_get_and_skips_a_304_response(self):
+        connection = Mock()
+        item = {
+            "id": 1,
+            "url_hash": "root",
+            "url": "https://example.org/",
+            "depth": 0,
+            "attempt_count": 2,
+            "lease_token": "lease",
+            "etag": '"etag-1"',
+            "last_modified": "Wed, 21 Oct 2015 07:28:00 GMT",
+            "content_hash": "known-hash",
+        }
+        response = Mock(
+            status_code=304,
+            headers={"ETag": '"etag-1"'},
+            is_redirect=False,
+            is_permanent_redirect=False,
+        )
+
+        with (
+            patch("crawler.setup_db"),
+            patch("crawler.get_db", return_value=connection),
+            patch("crawler.enqueue_frontier_urls"),
+            patch("crawler.claim_next_url", side_effect=[item, None]),
+            patch("crawler.finish_frontier_url") as finish,
+            patch("crawler.can_fetch", return_value=True),
+            patch("crawler.fetch_response", return_value=(response, None)) as fetch,
+            patch("crawler.BeautifulSoup") as parse,
+            patch("crawler.save_page") as save_page,
+        ):
+            changed_pages = crawl(
+                seed_urls=["https://example.org/"],
+                allowed_domains={"example.org"},
+                max_pages=1,
+                politeness_delay=0,
+            )
+
+        self.assertEqual(changed_pages, 0)
+        self.assertEqual(
+            fetch.call_args.kwargs["request_headers"],
+            {
+                "If-None-Match": '"etag-1"',
+                "If-Modified-Since": "Wed, 21 Oct 2015 07:28:00 GMT",
+            },
+        )
+        parse.assert_not_called()
+        save_page.assert_not_called()
+        self.assertEqual(finish.call_args.args[2], "done")
+        self.assertEqual(finish.call_args.kwargs["last_status"], 304)
+
+    def test_crawl_hashes_before_extraction_and_skips_unchanged_html(self):
+        connection = Mock()
+        body = b"<html>same response bytes</html>"
+        item = {
+            "id": 1,
+            "url_hash": "root",
+            "url": "https://example.org/",
+            "depth": 0,
+            "attempt_count": 1,
+            "lease_token": "lease",
+            "content_hash": crawler.hashlib.sha256(body).hexdigest(),
+        }
+        response = Mock(
+            status_code=200,
+            headers={"Content-Type": "text/html"},
+            is_redirect=False,
+            is_permanent_redirect=False,
+        )
+
+        with (
+            patch("crawler.setup_db"),
+            patch("crawler.get_db", return_value=connection),
+            patch("crawler.enqueue_frontier_urls"),
+            patch("crawler.claim_next_url", side_effect=[item, None]),
+            patch("crawler.finish_frontier_url") as finish,
+            patch("crawler.can_fetch", return_value=True),
+            patch("crawler.fetch_response", return_value=(response, body)),
+            patch("crawler.BeautifulSoup") as parse,
+            patch("crawler.save_page") as save_page,
+        ):
+            changed_pages = crawl(
+                seed_urls=["https://example.org/"],
+                allowed_domains={"example.org"},
+                max_pages=1,
+                politeness_delay=0,
+            )
+
+        self.assertEqual(changed_pages, 0)
+        parse.assert_not_called()
+        save_page.assert_not_called()
+        self.assertEqual(finish.call_args.kwargs["content_hash"], item["content_hash"])
+
+    def test_crawl_saves_and_counts_changed_content(self):
+        connection = Mock()
+        body = (
+            b"<html><title>Changed</title><body>"
+            + b"Useful searchable page content. " * 8
+            + b"</body></html>"
+        )
+        item = {
+            "id": 1,
+            "url_hash": "root",
+            "url": "https://example.org/",
+            "depth": 0,
+            "attempt_count": 1,
+            "lease_token": "lease",
+            "etag": '"old"',
+            "last_modified": "old-date",
+            "content_hash": "old-content",
+        }
+        response = Mock(
+            status_code=200,
+            headers={
+                "Content-Type": "text/html",
+                "ETag": '"new"',
+                "Last-Modified": "new-date",
+            },
+            is_redirect=False,
+            is_permanent_redirect=False,
+        )
+
+        with (
+            patch("crawler.setup_db"),
+            patch("crawler.get_db", return_value=connection),
+            patch("crawler.enqueue_frontier_urls"),
+            patch("crawler.claim_next_url", side_effect=[item, None]),
+            patch("crawler.finish_frontier_url") as finish,
+            patch("crawler.can_fetch", return_value=True),
+            patch("crawler.fetch_response", return_value=(response, body)) as fetch,
+            patch("crawler.save_page") as save_page,
+            patch("crawler.save_edges"),
+        ):
+            changed_pages = crawl(
+                seed_urls=["https://example.org/"],
+                allowed_domains={"example.org"},
+                max_pages=1,
+                politeness_delay=0,
+            )
+
+        self.assertEqual(changed_pages, 1)
+        self.assertEqual(fetch.call_args.kwargs["request_headers"]["If-None-Match"], '"old"')
+        save_page.assert_called_once()
+        self.assertEqual(finish.call_args.args[2], "done")
+        self.assertEqual(finish.call_args.kwargs["last_status"], 200)
+        self.assertEqual(
+            finish.call_args.kwargs["content_hash"],
+            crawler.hashlib.sha256(body).hexdigest(),
+        )
+        self.assertEqual(finish.call_args.kwargs["etag"], '"new"')
+        self.assertEqual(finish.call_args.kwargs["last_modified"], "new-date")
 
     def test_crawl_processes_only_the_requested_frontier_batch(self):
         connection = Mock()
@@ -446,6 +642,7 @@ class CrawlerHelperTests(unittest.TestCase):
         response = Mock(status_code=404, headers={}, is_redirect=False, is_permanent_redirect=False)
 
         with (
+            patch("crawler.setup_db"),
             patch("crawler.get_db", return_value=connection),
             patch("crawler.enqueue_frontier_urls"),
             patch("crawler.claim_next_url", side_effect=items) as claim,
@@ -461,7 +658,7 @@ class CrawlerHelperTests(unittest.TestCase):
             )
 
         self.assertEqual(claim.call_count, 2)
-        self.assertEqual(connection.close.call_count, 2)
+        connection.close.assert_called_once()
 
     def test_wikipedia_text_prefers_main_content(self):
         html = """

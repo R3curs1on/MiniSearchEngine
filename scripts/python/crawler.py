@@ -29,6 +29,10 @@ MAX_RETRY_BACKOFF_SECONDS = 8.0
 RESPONSE_CHUNK_SIZE = 8192
 FRONTIER_LEASE_SECONDS = 300
 FRONTIER_FINAL_STATUSES = {"done", "failed", "blocked", "skipped"}
+SUCCESS_RECRAWL_SECONDS = 7 * 24 * 60 * 60
+PERMANENT_RECRAWL_SECONDS = 30 * 24 * 60 * 60
+TRANSIENT_RETRY_BASE_SECONDS = 60
+TRANSIENT_RETRY_MAX_SECONDS = 24 * 60 * 60
 DEFAULT_USER_AGENT = os.getenv("CRAWLER_USER_AGENT", "MiniIndexer/1.0 (+https://localhost/mini-search)")
 USER_AGENT = DEFAULT_USER_AGENT
 MAX_URL_LENGTH = 2000
@@ -102,6 +106,10 @@ def setup_db():
             status VARCHAR(16) NOT NULL DEFAULT 'queued',
             attempt_count INT NOT NULL DEFAULT 0,
             next_crawl_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            etag VARCHAR(1024),
+            last_modified VARCHAR(128),
+            content_hash CHAR(64),
+            last_status SMALLINT,
             lease_token CHAR(32),
             lease_expires_at TIMESTAMP NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -112,6 +120,25 @@ def setup_db():
         )
         """
     )
+
+    cursor.execute(
+        """
+        SELECT COLUMN_NAME
+        FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'crawl_frontier'
+        """
+    )
+    existing_columns = {row[0] for row in cursor.fetchall()}
+    for column, definition in (
+        ("etag", "VARCHAR(1024) NULL"),
+        ("last_modified", "VARCHAR(128) NULL"),
+        ("content_hash", "CHAR(64) NULL"),
+        ("last_status", "SMALLINT NULL"),
+    ):
+        if column not in existing_columns:
+            cursor.execute(
+                f"ALTER TABLE crawl_frontier ADD COLUMN {column} {definition}"
+            )
 
     conn.commit()
     cursor.close()
@@ -186,7 +213,10 @@ def claim_next_url(conn, lease_seconds=FRONTIER_LEASE_SECONDS):
                 attempt_count = attempt_count + 1,
                 lease_token = %s,
                 lease_expires_at = TIMESTAMPADD(SECOND, %s, CURRENT_TIMESTAMP)
-            WHERE (status = 'queued' AND next_crawl_at <= CURRENT_TIMESTAMP)
+            WHERE (
+                    status IN ('queued', 'done', 'failed', 'blocked', 'skipped')
+                    AND next_crawl_at <= CURRENT_TIMESTAMP
+                  )
                OR (status = 'leased' AND lease_expires_at <= CURRENT_TIMESTAMP)
             ORDER BY next_crawl_at, id
             LIMIT 1
@@ -199,7 +229,9 @@ def claim_next_url(conn, lease_seconds=FRONTIER_LEASE_SECONDS):
 
         cursor.execute(
             """
-            SELECT id, url_hash, url, depth, attempt_count, lease_token
+            SELECT
+                id, url_hash, url, depth, attempt_count, lease_token,
+                etag, last_modified, content_hash, last_status
             FROM crawl_frontier
             WHERE lease_token = %s
             """,
@@ -218,20 +250,63 @@ def claim_next_url(conn, lease_seconds=FRONTIER_LEASE_SECONDS):
         cursor.close()
 
 
-def finish_frontier_url(conn, item, status):
+def recrawl_delay(status, attempt_count, last_status=None):
+    """Choose the next revisit interval for a finished crawl attempt."""
+    if status == "done":
+        return SUCCESS_RECRAWL_SECONDS
+    if status in {"blocked", "skipped"} or (
+        last_status is not None
+        and 400 <= last_status < 500
+        and last_status not in {408, 429}
+    ):
+        return PERMANENT_RECRAWL_SECONDS
+
+    retry_number = min(max(attempt_count - 1, 0), 11)
+    return min(
+        TRANSIENT_RETRY_BASE_SECONDS * (2 ** retry_number),
+        TRANSIENT_RETRY_MAX_SECONDS,
+    )
+
+
+def finish_frontier_url(
+    conn,
+    item,
+    status,
+    last_status=None,
+    etag=None,
+    last_modified=None,
+    content_hash=None,
+):
     """Finish a lease only if this worker still owns its token."""
     if status not in FRONTIER_FINAL_STATUSES:
         raise ValueError(f"Invalid final frontier status: {status!r}")
 
+    delay = recrawl_delay(status, item["attempt_count"], last_status)
     cursor = conn.cursor()
     try:
         cursor.execute(
             """
             UPDATE crawl_frontier
-            SET status = %s, lease_token = NULL, lease_expires_at = NULL
+            SET status = %s,
+                last_status = COALESCE(%s, last_status),
+                etag = COALESCE(%s, etag),
+                last_modified = COALESCE(%s, last_modified),
+                content_hash = COALESCE(%s, content_hash),
+                next_crawl_at = TIMESTAMPADD(SECOND, %s, CURRENT_TIMESTAMP),
+                lease_token = NULL,
+                lease_expires_at = NULL
             WHERE id = %s AND status = 'leased' AND lease_token = %s
             """,
-            (status, item["id"], item["lease_token"]),
+            (
+                status,
+                last_status,
+                etag,
+                last_modified,
+                content_hash,
+                delay,
+                item["id"],
+                item["lease_token"],
+            ),
         )
         if cursor.rowcount != 1:
             raise RuntimeError(
@@ -352,6 +427,7 @@ def fetch_response(
     max_response_bytes=None,
     allow_redirects=False,
     read_any_body=False,
+    request_headers=None,
 ):
     """Fetch a response with bounded retries and optional streamed body limits."""
     if not 0 <= retries <= MAX_RETRIES:
@@ -371,10 +447,13 @@ def fetch_response(
         wait_for_host(host, domain_timestamps, politeness_delay)
         response = None
         try:
+            headers = {"User-Agent": user_agent}
+            if request_headers:
+                headers.update(request_headers)
             response = requests.get(
                 url,
                 timeout=timeout,
-                headers={"User-Agent": user_agent},
+                headers=headers,
                 allow_redirects=allow_redirects,
                 stream=max_response_bytes is not None,
             )
@@ -667,7 +746,7 @@ def crawl(
 
     domain_ts = {}
     processed = 0
-    saved_pages = 0
+    changed_pages = 0
 
     try:
         enqueue_frontier_urls(conn, normalized_seeds)
@@ -684,7 +763,7 @@ def crawl(
             if not host_is_allowed(url, allowed_domains):
                 log.info("Blocking %s because its host is not allowlisted", url)
                 log_crawl(conn, url, 403)
-                finish_frontier_url(conn, item, "blocked")
+                finish_frontier_url(conn, item, "blocked", last_status=403)
                 continue
 
             if not can_fetch(
@@ -698,8 +777,14 @@ def crawl(
             ):
                 log.info("Skipping %s because robots.txt disallows it for %s", url, user_agent)
                 log_crawl(conn, url, 403)
-                finish_frontier_url(conn, item, "blocked")
+                finish_frontier_url(conn, item, "blocked", last_status=403)
                 continue
+
+            request_headers = {}
+            if item.get("etag"):
+                request_headers["If-None-Match"] = item["etag"]
+            if item.get("last_modified"):
+                request_headers["If-Modified-Since"] = item["last_modified"]
 
             try:
                 response, body = fetch_response(
@@ -711,15 +796,18 @@ def crawl(
                     domain_timestamps=domain_ts,
                     max_response_bytes=max_response_bytes,
                     allow_redirects=False,
+                    request_headers=request_headers,
                 )
             except requests.exceptions.RequestException as exc:
                 log.warning("Failed %s after %s attempts: %s", url, retries + 1, exc)
                 log_crawl(conn, url, 0)
-                finish_frontier_url(conn, item, "failed")
+                finish_frontier_url(conn, item, "failed", last_status=0)
                 continue
 
             try:
                 log_crawl(conn, url, response.status_code)
+                etag = response.headers.get("ETag")
+                last_modified = response.headers.get("Last-Modified")
 
                 if response.is_redirect or response.is_permanent_redirect:
                     location = response.headers.get("Location")
@@ -731,14 +819,47 @@ def crawl(
                             discovered_from=url,
                             depth=depth,
                         )
-                    finish_frontier_url(conn, item, "done")
+                    finish_frontier_url(
+                        conn,
+                        item,
+                        "done",
+                        last_status=response.status_code,
+                        etag=etag,
+                        last_modified=last_modified,
+                    )
+                    continue
+
+                if response.status_code == 304:
+                    finish_frontier_url(
+                        conn,
+                        item,
+                        "done",
+                        last_status=304,
+                        etag=etag,
+                        last_modified=last_modified,
+                        content_hash=item.get("content_hash"),
+                    )
                     continue
 
                 if response.status_code != 200:
-                    finish_frontier_url(conn, item, "failed")
+                    finish_frontier_url(
+                        conn,
+                        item,
+                        "failed",
+                        last_status=response.status_code,
+                        etag=etag,
+                        last_modified=last_modified,
+                    )
                     continue
                 if "text/html" not in response.headers.get("Content-Type", "").lower():
-                    finish_frontier_url(conn, item, "skipped")
+                    finish_frontier_url(
+                        conn,
+                        item,
+                        "skipped",
+                        last_status=response.status_code,
+                        etag=etag,
+                        last_modified=last_modified,
+                    )
                     continue
                 if body is None:
                     log.info(
@@ -746,7 +867,27 @@ def crawl(
                         url,
                         max_response_bytes,
                     )
-                    finish_frontier_url(conn, item, "skipped")
+                    finish_frontier_url(
+                        conn,
+                        item,
+                        "skipped",
+                        last_status=response.status_code,
+                        etag=etag,
+                        last_modified=last_modified,
+                    )
+                    continue
+
+                content_hash = hashlib.sha256(body).hexdigest()
+                if item.get("content_hash") == content_hash:
+                    finish_frontier_url(
+                        conn,
+                        item,
+                        "done",
+                        last_status=response.status_code,
+                        etag=etag,
+                        last_modified=last_modified,
+                        content_hash=content_hash,
+                    )
                     continue
 
                 soup = BeautifulSoup(body, "lxml")
@@ -754,7 +895,14 @@ def crawl(
                 text = extract_text(soup, url)
 
                 if len(text) < 100:
-                    finish_frontier_url(conn, item, "skipped")
+                    finish_frontier_url(
+                        conn,
+                        item,
+                        "skipped",
+                        last_status=response.status_code,
+                        etag=etag,
+                        last_modified=last_modified,
+                    )
                     continue
 
                 save_page(conn, url, title, text)
@@ -767,18 +915,27 @@ def crawl(
                         discovered_from=url,
                         depth=depth + 1,
                     )
-                finish_frontier_url(conn, item, "done")
-                saved_pages += 1
+                finish_frontier_url(
+                    conn,
+                    item,
+                    "done",
+                    last_status=response.status_code,
+                    etag=etag,
+                    last_modified=last_modified,
+                    content_hash=content_hash,
+                )
+                changed_pages += 1
             finally:
                 response.close()
     finally:
         conn.close()
 
     log.info(
-        "Done. Processed %s frontier URLs and saved %s pages.",
+        "Done. Processed %s frontier URLs and changed %s pages.",
         processed,
-        saved_pages,
+        changed_pages,
     )
+    return changed_pages
 
 
 if __name__ == "__main__":
@@ -844,7 +1001,7 @@ if __name__ == "__main__":
         help="Delete existing pages/crawl history first. Use this when switching corpora.",
     )
     args = parser.parse_args()
-    crawl(
+    changed_pages = crawl(
         seed_urls=args.seed,
         allowed_domains=args.allow_domain,
         max_pages=args.max,
@@ -856,3 +1013,4 @@ if __name__ == "__main__":
         request_timeout=args.request_timeout,
         retries=args.retries,
     )
+    print(changed_pages)

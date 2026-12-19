@@ -115,7 +115,7 @@ python3 scripts/python/crawler.py \
   --max 120
 ```
 
-Allowed domains include their subdomains. If `--allow-domain` is omitted, only the seed hostnames are allowed. New URLs and allowlisted links are saved in MySQL, so queued work survives process restarts. Re-running with the same seeds resumes queued work; completed URLs are not automatically recrawled yet.
+Allowed domains include their subdomains. If `--allow-domain` is omitted, only the seed hostnames are allowed. New URLs and allowlisted links are saved in MySQL, so queued work survives process restarts. Re-running with the same seeds resumes queued work, and completed URLs are revisited when their schedule is due.
 
 URL normalization removes fragments, default ports, and known tracking
 parameters (`utm_*`, `fbclid`, `gclid`, and related click IDs). Other query
@@ -139,15 +139,25 @@ responses are not retried. Override these values with `--max`, `--max-depth`,
 
 The crawler creates a `crawl_frontier` table with one row per normalized URL:
 URL hash, URL, host, depth, discovery source, status, attempt count,
-`next_crawl_at`, and lease token/expiry. A worker claims one due row at a time
+`next_crawl_at`, ETag, Last-Modified, content hash, last HTTP status, and lease
+token/expiry. A worker claims one due row at a time
 with an atomic MySQL update. If a worker exits while holding a row, another run
 can reclaim it after the five-minute lease expires. This is at-least-once
 processing: a crash after saving a page but before finishing its lease may
 fetch that URL again. Page and graph writes remain safe to repeat.
 
+The crawler sends conditional requests with saved ETags and Last-Modified
+values. A `304 Not Modified` response skips page extraction; otherwise a
+matching response-body hash skips extraction and page/graph writes. Successful
+pages are scheduled again in 7 days, transient failures use exponential
+backoff from 1 minute up to 24 hours, and permanent failures or robots denials
+are retried after 30 days. The crawl/index job rebuilds the index only when
+page content changes; `FRESH_CRAWL=1` still forces a rebuild after clearing
+the corpus.
+
 Per-host delays are enforced by each crawler process. Coordinating those delays
-between multiple simultaneous processes, scheduled recrawling, and crawl
-metrics are not implemented yet.
+between multiple simultaneous processes and crawl metrics are not implemented
+yet.
 
 ### Option B: End-to-end pipeline
 
@@ -163,7 +173,7 @@ The pipeline script:
 
 The pipeline preserves existing crawl data by default. To deliberately clear it before crawling, use `FRESH_CRAWL=1 npm run pipeline -- <seed-url> <page-limit>`.
 
-For a recurring job, use `npm run crawl-index -- <seed-url> <page-limit>`. It crawls and indexes without starting another API process. It also preserves existing crawl data by default; `FRESH_CRAWL=1` is an explicit opt-in.
+For a recurring job, use `npm run crawl-index -- <seed-url> <page-limit>`. It crawls and rebuilds the index only if page content changed, without starting another API process. It also preserves existing crawl data by default; `FRESH_CRAWL=1` is an explicit opt-in and forces an index rebuild.
 
 ## Search Experience
 

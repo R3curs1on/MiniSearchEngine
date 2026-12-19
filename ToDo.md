@@ -52,9 +52,10 @@ Build a small search engine for a few hundred thousand pages across multiple sit
 - [x] Add a persistent MySQL frontier with normalized URL, host, discovery source, status, attempt count, `next_crawl_at`, and lease expiry.
 - [x] Enqueue seeds and allowlisted discovered links; atomically lease due URLs so concurrent workers do not claim the same row.
 - [ ] Schedule work per host and persist politeness state across process restarts.
-- [ ] Store ETag, Last-Modified, content hash, last status, and recrawl time; use conditional requests and skip unchanged page/index work.
-- [ ] Revisit pages using `next_crawl_at`, with bounded exponential backoff for transient failures and appropriate handling for permanent failures.
+- [x] Store ETag, Last-Modified, content hash, last status, and recrawl time; use conditional requests and skip unchanged page/index work.
+- [x] Revisit pages using `next_crawl_at`, with bounded exponential backoff for transient failures and an explicit delay for permanent failures.
 - [x] Add a bounded crawler worker command that drains due frontier work and can be run manually or by macOS `launchd`; keep scheduling separate from the crawler implementation.
+- [x] Skip page extraction and index rebuilds when a recrawl confirms that page content is unchanged.
 - [ ] Expose crawl status and metrics (queued, due, leased, success/failure, last crawl) so the job can be monitored.
 
 ## Phase 4 - Incremental indexing with stale-but-consistent search
