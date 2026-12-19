@@ -34,9 +34,9 @@ Build a small search engine for a few hundred thousand pages across multiple sit
 - [x] Remove known tracking parameters while preserving other query parameters and their original order.
 - [x] Preserve breadth-first traversal with `collections.deque`, deduplicate queued/visited URLs, and refetch known pages so they can contribute newly discovered links.
 - [x] Keep `robots.txt` checks and per-domain politeness delays.
-- [ ] Make crawl delays/timeouts configurable and add bounded retries for transient request failures.
+- [x] Make crawl delays/timeouts configurable and add bounded retries for transient request failures.
 - [x] Keep the existing page-count and content-type limits.
-- [ ] Add URL-depth and response-size limits to reduce crawler traps and memory use.
+- [x] Add URL-depth and streamed response-size limits to reduce crawler traps and memory use.
 - [ ] Add near-duplicate detection (SimHash) after a reliable normalized-URL crawl is in place.
 
 ## Phase 2 - Useful, bounded page extraction

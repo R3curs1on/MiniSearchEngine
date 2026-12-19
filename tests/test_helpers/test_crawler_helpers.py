@@ -20,7 +20,9 @@ allowed_domain_links = crawler.allowed_domain_links
 can_fetch = crawler.can_fetch
 crawl = crawler.crawl
 extract_text = crawler.extract_text
+fetch_response = crawler.fetch_response
 normalize_url = crawler.normalize_url
+read_response_body = crawler.read_response_body
 wikipedia_article_url = crawler.wikipedia_article_url
 
 
@@ -89,13 +91,143 @@ class CrawlerHelperTests(unittest.TestCase):
             "https://example.org/search?q=red%20fox&page=2",
         )
 
+    def test_read_response_body_stops_at_the_size_limit(self):
+        remaining_chunks = []
+
+        def chunks():
+            yield b"1234"
+            yield b"56"
+            remaining_chunks.append("read")
+            yield b"more"
+
+        response = Mock()
+        response.iter_content.return_value = chunks()
+
+        body = read_response_body(response, max_bytes=5)
+
+        self.assertIsNone(body)
+        self.assertEqual(remaining_chunks, [])
+
+    def test_fetch_response_retries_network_errors_and_server_errors(self):
+        response = Mock(
+            status_code=200,
+            headers={"Content-Type": "text/html"},
+            encoding="utf-8",
+        )
+        response.iter_content.return_value = [b"page"]
+        timestamps = {}
+
+        with (
+            patch(
+                "crawler.requests.get",
+                side_effect=[
+                    crawler.requests.exceptions.Timeout("timed out"),
+                    Mock(status_code=503),
+                    response,
+                ],
+            ) as get,
+            patch("crawler.time.sleep") as sleep,
+        ):
+            result, body = fetch_response(
+                "https://example.org/page",
+                retries=2,
+                politeness_delay=0,
+                timeout=2.5,
+                domain_timestamps=timestamps,
+                max_response_bytes=10,
+            )
+
+        self.assertIs(result, response)
+        self.assertEqual(body, b"page")
+        self.assertEqual(get.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(get.call_args.kwargs["timeout"], 2.5)
+        self.assertTrue(get.call_args.kwargs["stream"])
+
+    def test_fetch_response_does_not_retry_permanent_http_failures(self):
+        response = Mock(status_code=404)
+        with (
+            patch("crawler.requests.get", return_value=response) as get,
+            patch("crawler.time.sleep") as sleep,
+        ):
+            result, body = fetch_response(
+                "https://example.org/missing",
+                retries=3,
+                politeness_delay=0,
+                domain_timestamps={},
+                max_response_bytes=100,
+            )
+
+        self.assertIs(result, response)
+        self.assertIsNone(body)
+        get.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_host_delay_waits_only_for_the_remaining_interval(self):
+        with (
+            patch("crawler.time.monotonic", return_value=5.0),
+            patch("crawler.time.sleep") as sleep,
+        ):
+            crawler.wait_for_host("example.org", {"example.org": 4.0}, delay=3.0)
+
+        sleep.assert_called_once_with(2.0)
+
+    def test_crawl_does_not_follow_links_beyond_max_depth(self):
+        page = Mock(
+            status_code=200,
+            headers={"Content-Type": "text/html"},
+            encoding="utf-8",
+        )
+        page.iter_content.return_value = [
+            (
+                "<html><title>Root</title><body>"
+                + "Useful searchable page content. " * 8
+                + '<a href="/child">child</a></body></html>'
+            ).encode()
+        ]
+
+        with (
+            patch("crawler.get_db", return_value=Mock()),
+            patch("crawler.can_fetch", return_value=True),
+            patch("crawler.requests.get", return_value=page) as get,
+        ):
+            crawl(
+                seed_urls=["https://example.org/"],
+                allowed_domains={"example.org"},
+                max_pages=2,
+                max_depth=0,
+                politeness_delay=0,
+            )
+
+        get.assert_called_once()
+
     def test_robots_http_statuses_map_to_expected_access_rules(self):
         for status, expected in ((403, False), (404, True)):
             with self.subTest(status=status):
                 response = Mock(status_code=status, text="")
                 url = f"https://robots-{status}.example.test/page"
-                with patch("crawler.requests.get", return_value=response):
+                with patch("crawler.requests.get", return_value=response) as get:
                     self.assertEqual(can_fetch(url, "TestBot"), expected)
+                    get.assert_called_once()
+
+    def test_oversized_robots_file_fails_closed(self):
+        response = Mock(
+            status_code=200,
+            headers={"Content-Type": "text/plain"},
+            encoding="utf-8",
+        )
+        response.iter_content.return_value = [b"robots file is too large"]
+
+        with patch("crawler.requests.get", return_value=response) as get:
+            allowed = can_fetch(
+                "https://robots-large.example.test/page",
+                "TestBot",
+                politeness_delay=0,
+                max_response_bytes=4,
+            )
+
+        self.assertFalse(allowed)
+        self.assertTrue(get.call_args.kwargs["stream"])
 
     def test_crawl_starts_from_multiple_seeds_and_follows_allowed_domains(self):
         page_text = "Useful searchable page content. " * 8
@@ -117,15 +249,15 @@ class CrawlerHelperTests(unittest.TestCase):
 
         def response_for(url, **_kwargs):
             requested_urls.append(url)
-            return Mock(
+            response = Mock(
                 status_code=200,
                 headers={"Content-Type": "text/html"},
-                content=pages[url].encode(),
-                apparent_encoding="utf-8",
                 encoding="utf-8",
                 is_redirect=False,
                 is_permanent_redirect=False,
             )
+            response.iter_content.return_value = [pages[url].encode()]
+            return response
 
         connection = Mock()
         connection.cursor.return_value.lastrowid = 1
@@ -139,6 +271,7 @@ class CrawlerHelperTests(unittest.TestCase):
                 seed_urls=["https://example.org/", "https://another.test/"],
                 allowed_domains={"example.org", "another.test"},
                 max_pages=3,
+                politeness_delay=0,
             )
 
         self.assertEqual(

@@ -20,10 +20,22 @@ log = logging.getLogger(__name__)
 
 POLITENESS_DELAY = 1.0
 REQUEST_TIMEOUT = 10
+DEFAULT_MAX_DEPTH = 5
+DEFAULT_MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+DEFAULT_RETRIES = 2
+MAX_RETRIES = 5
+RETRY_BACKOFF_SECONDS = 0.5
+MAX_RETRY_BACKOFF_SECONDS = 8.0
+RESPONSE_CHUNK_SIZE = 8192
 DEFAULT_USER_AGENT = os.getenv("CRAWLER_USER_AGENT", "MiniIndexer/1.0 (+https://localhost/mini-search)")
 USER_AGENT = DEFAULT_USER_AGENT
 MAX_URL_LENGTH = 2000
 TRACKING_QUERY_PARAMS = {"fbclid", "gclid", "dclid", "msclkid", "mc_cid", "mc_eid"}
+TRANSIENT_REQUEST_ERRORS = (
+    requests.exceptions.Timeout,
+    requests.exceptions.ConnectionError,
+    requests.exceptions.ChunkedEncodingError,
+)
 ROBOTS_CACHE = {}
 
 
@@ -159,7 +171,112 @@ def log_crawl(conn, url, status):
     cursor.close()
 
 
-def can_fetch(url, user_agent=USER_AGENT):
+def wait_for_host(host, domain_timestamps, delay):
+    """Wait until this host's configured politeness interval has elapsed."""
+    elapsed = time.monotonic() - domain_timestamps.get(host, 0)
+    if elapsed < delay:
+        time.sleep(delay - elapsed)
+
+
+def wait_before_retry(attempt):
+    """Apply capped exponential backoff before the next request attempt."""
+    delay = min(
+        RETRY_BACKOFF_SECONDS * (2 ** attempt),
+        MAX_RETRY_BACKOFF_SECONDS,
+    )
+    time.sleep(delay)
+
+
+def read_response_body(response, max_bytes):
+    """Read a response up to the byte limit; return None if it is too large."""
+    if max_bytes < 1:
+        raise ValueError("max_bytes must be greater than zero.")
+
+    body = bytearray()
+    chunk_size = min(RESPONSE_CHUNK_SIZE, max_bytes)
+    for chunk in response.iter_content(chunk_size=chunk_size):
+        if not chunk:
+            continue
+        if len(body) + len(chunk) > max_bytes:
+            return None
+        body.extend(chunk)
+    return bytes(body)
+
+
+def fetch_response(
+    url,
+    user_agent=USER_AGENT,
+    timeout=REQUEST_TIMEOUT,
+    retries=DEFAULT_RETRIES,
+    politeness_delay=POLITENESS_DELAY,
+    domain_timestamps=None,
+    max_response_bytes=None,
+    allow_redirects=False,
+    read_any_body=False,
+):
+    """Fetch a response with bounded retries and optional streamed body limits."""
+    if not 0 <= retries <= MAX_RETRIES:
+        raise ValueError(f"retries must be between 0 and {MAX_RETRIES}.")
+    if timeout <= 0:
+        raise ValueError("timeout must be greater than zero.")
+    if politeness_delay < 0:
+        raise ValueError("politeness_delay cannot be negative.")
+    if max_response_bytes is not None and max_response_bytes < 1:
+        raise ValueError("max_response_bytes must be greater than zero.")
+
+    if domain_timestamps is None:
+        domain_timestamps = {}
+    host = urlparse(url).hostname or ""
+
+    for attempt in range(retries + 1):
+        wait_for_host(host, domain_timestamps, politeness_delay)
+        response = None
+        try:
+            response = requests.get(
+                url,
+                timeout=timeout,
+                headers={"User-Agent": user_agent},
+                allow_redirects=allow_redirects,
+                stream=max_response_bytes is not None,
+            )
+            domain_timestamps[host] = time.monotonic()
+
+            if 500 <= response.status_code < 600 and attempt < retries:
+                response.close()
+                wait_before_retry(attempt)
+                continue
+
+            body = None
+            content_type = response.headers.get("Content-Type", "").lower()
+            if (
+                max_response_bytes is not None
+                and response.status_code == 200
+                and (read_any_body or "text/html" in content_type)
+            ):
+                body = read_response_body(response, max_response_bytes)
+            return response, body
+        except requests.exceptions.SSLError:
+            if response is not None:
+                response.close()
+            raise
+        except TRANSIENT_REQUEST_ERRORS:
+            if response is not None:
+                response.close()
+            domain_timestamps[host] = time.monotonic()
+            if attempt >= retries:
+                raise
+            wait_before_retry(attempt)
+
+
+def can_fetch(
+    url,
+    user_agent=USER_AGENT,
+    request_timeout=REQUEST_TIMEOUT,
+    retries=DEFAULT_RETRIES,
+    politeness_delay=POLITENESS_DELAY,
+    domain_timestamps=None,
+    max_response_bytes=DEFAULT_MAX_RESPONSE_BYTES,
+):
     """Check robots.txt rules for a URL using the active crawler user agent."""
     parsed = urlparse(url)
     base = f"{parsed.scheme}://{parsed.netloc}"
@@ -169,23 +286,39 @@ def can_fetch(url, user_agent=USER_AGENT):
         robots_url = f"{base}/robots.txt"
         rp.set_url(robots_url)
         try:
-            # Fetch robots.txt with the same UA used for page fetches.
-            # Some hosts (including Wikipedia) may block generic urllib UAs.
-            resp = requests.get(
+            response, body = fetch_response(
                 robots_url,
-                timeout=REQUEST_TIMEOUT,
-                headers={"User-Agent": user_agent},
+                user_agent=user_agent,
+                timeout=request_timeout,
+                retries=retries,
+                politeness_delay=politeness_delay,
+                domain_timestamps=domain_timestamps,
+                max_response_bytes=max_response_bytes,
                 allow_redirects=True,
+                read_any_body=True,
             )
-            if resp.status_code in (401, 403):
-                rp.parse(["User-agent: *", "Disallow: /"])
-            elif 400 <= resp.status_code < 500:
-                rp.parse(["User-agent: *", "Allow: /"])
-            elif 200 <= resp.status_code < 400:
-                rp.parse(resp.text.splitlines())
-            else:
-                log.warning("robots.txt returned status %s for %s", resp.status_code, base)
-        except Exception as exc:
+            try:
+                if response.status_code in (401, 403):
+                    rp.parse(["User-agent: *", "Disallow: /"])
+                elif 400 <= response.status_code < 500:
+                    rp.parse(["User-agent: *", "Allow: /"])
+                elif response.status_code == 200 and body is None:
+                    log.warning("robots.txt exceeds the response-size limit for %s", base)
+                    rp.parse(["User-agent: *", "Disallow: /"])
+                elif response.status_code == 200:
+                    text = body.decode(response.encoding or "utf-8", errors="replace")
+                    rp.parse(text.splitlines())
+                elif 200 < response.status_code < 400:
+                    rp.parse([])
+                else:
+                    log.warning(
+                        "robots.txt returned status %s for %s",
+                        response.status_code,
+                        base,
+                    )
+            finally:
+                response.close()
+        except requests.exceptions.RequestException as exc:
             log.warning("robots.txt check failed for %s: %s", base, exc)
         ROBOTS_CACHE[cache_key] = rp
     return ROBOTS_CACHE[cache_key].can_fetch(user_agent, url)
@@ -342,8 +475,24 @@ def crawl(
     max_pages=200,
     fresh=False,
     user_agent=USER_AGENT,
+    max_depth=DEFAULT_MAX_DEPTH,
+    max_response_bytes=DEFAULT_MAX_RESPONSE_BYTES,
+    politeness_delay=POLITENESS_DELAY,
+    request_timeout=REQUEST_TIMEOUT,
+    retries=DEFAULT_RETRIES,
 ):
     """Crawl pages breadth-first and persist pages, logs, and link edges."""
+    if max_depth < 0:
+        raise ValueError("max_depth cannot be negative.")
+    if max_response_bytes < 1:
+        raise ValueError("max_response_bytes must be greater than zero.")
+    if politeness_delay < 0:
+        raise ValueError("politeness_delay cannot be negative.")
+    if request_timeout <= 0:
+        raise ValueError("request_timeout must be greater than zero.")
+    if not 0 <= retries <= MAX_RETRIES:
+        raise ValueError(f"retries must be between 0 and {MAX_RETRIES}.")
+
     normalized_seeds = []
     for seed_url in seed_urls:
         normalized_seed = normalize_url(seed_url)
@@ -376,57 +525,74 @@ def crawl(
     conn = get_db()
     log.info("Using User-Agent: %s", user_agent)
 
-    queue = deque(dict.fromkeys(normalized_seeds))
-    queued = set(queue)
+    queue = deque((url, 0) for url in dict.fromkeys(normalized_seeds))
+    queued = {url for url, _ in queue}
     visited = set()
     domain_ts = {}
     count = 0
 
     while queue and count < max_pages:
-        url = queue.popleft()
+        url, depth = queue.popleft()
         queued.discard(url)
         if url in visited:
             continue
         visited.add(url)
 
-        if not can_fetch(url, user_agent):
+        if not can_fetch(
+            url,
+            user_agent,
+            request_timeout=request_timeout,
+            retries=retries,
+            politeness_delay=politeness_delay,
+            domain_timestamps=domain_ts,
+            max_response_bytes=max_response_bytes,
+        ):
             log.info("Skipping %s because robots.txt disallows it for %s", url, user_agent)
             log_crawl(conn, url, 403)
             continue
 
-        domain = urlparse(url).hostname or ""
-        elapsed = time.time() - domain_ts.get(domain, 0)
-        if elapsed < POLITENESS_DELAY:
-            time.sleep(POLITENESS_DELAY - elapsed)
-
         try:
             log.info("[%s/%s] %s", count + 1, max_pages, url)
-            resp = requests.get(
+            response, body = fetch_response(
                 url,
-                timeout=REQUEST_TIMEOUT,
-                headers={"User-Agent": user_agent},
+                user_agent=user_agent,
+                timeout=request_timeout,
+                retries=retries,
+                politeness_delay=politeness_delay,
+                domain_timestamps=domain_ts,
+                max_response_bytes=max_response_bytes,
                 allow_redirects=False,
             )
-            domain_ts[domain] = time.time()
-            log_crawl(conn, url, resp.status_code)
+        except requests.exceptions.RequestException as exc:
+            log.warning("Failed %s after %s attempts: %s", url, retries + 1, exc)
+            log_crawl(conn, url, 0)
+            continue
 
-            if resp.is_redirect or resp.is_permanent_redirect:
-                location = resp.headers.get("Location")
+        try:
+            log_crawl(conn, url, response.status_code)
+
+            if response.is_redirect or response.is_permanent_redirect:
+                location = response.headers.get("Location")
                 redirect_url = normalize_url(urljoin(url, location)) if location else None
                 if redirect_url and host_is_allowed(redirect_url, allowed_domains):
                     if redirect_url not in visited and redirect_url not in queued:
-                        queue.append(redirect_url)
+                        queue.append((redirect_url, depth))
                         queued.add(redirect_url)
                 continue
 
-            if resp.status_code != 200:
+            if response.status_code != 200:
                 continue
-            if "text/html" not in resp.headers.get("Content-Type", ""):
+            if "text/html" not in response.headers.get("Content-Type", "").lower():
+                continue
+            if body is None:
+                log.info(
+                    "Skipping %s because its response exceeds the %s-byte limit",
+                    url,
+                    max_response_bytes,
+                )
                 continue
 
-            encoding = resp.apparent_encoding or resp.encoding or "utf-8"
-            html = resp.content.decode(encoding, errors="replace")
-            soup = BeautifulSoup(html, "lxml")
+            soup = BeautifulSoup(body, "lxml")
             title = extract_title(soup, url, url)
             text = extract_text(soup, url)
 
@@ -438,13 +604,13 @@ def crawl(
             save_edges(conn, url, links)
             count += 1
 
-            for link in links:
-                if link not in visited and link not in queued:
-                    queue.append(link)
-                    queued.add(link)
-        except Exception as exc:
-            log.warning("Failed %s: %s", url, exc)
-            log_crawl(conn, url, 0)
+            if depth < max_depth:
+                for link in links:
+                    if link not in visited and link not in queued:
+                        queue.append((link, depth + 1))
+                        queued.add(link)
+        finally:
+            response.close()
 
     log.info("Done. Crawled %s pages.", count)
     conn.close()
@@ -468,6 +634,36 @@ if __name__ == "__main__":
     )
     parser.add_argument("--max", type=int, default=200, help="Max pages to crawl")
     parser.add_argument(
+        "--max-depth",
+        type=int,
+        default=DEFAULT_MAX_DEPTH,
+        help="Maximum link depth from each seed (seeds are depth 0)",
+    )
+    parser.add_argument(
+        "--max-response-bytes",
+        type=int,
+        default=DEFAULT_MAX_RESPONSE_BYTES,
+        help="Maximum streamed response size in bytes",
+    )
+    parser.add_argument(
+        "--politeness-delay",
+        type=float,
+        default=POLITENESS_DELAY,
+        help="Minimum seconds between requests to the same host",
+    )
+    parser.add_argument(
+        "--request-timeout",
+        type=float,
+        default=REQUEST_TIMEOUT,
+        help="HTTP timeout in seconds",
+    )
+    parser.add_argument(
+        "--retries",
+        type=int,
+        default=DEFAULT_RETRIES,
+        help=f"Retries for transient failures (0-{MAX_RETRIES})",
+    )
+    parser.add_argument(
         "--user-agent",
         default=USER_AGENT,
         help="User-Agent to send for robots.txt checks and page fetches",
@@ -484,4 +680,9 @@ if __name__ == "__main__":
         max_pages=args.max,
         fresh=args.fresh,
         user_agent=args.user_agent,
+        max_depth=args.max_depth,
+        max_response_bytes=args.max_response_bytes,
+        politeness_delay=args.politeness_delay,
+        request_timeout=args.request_timeout,
+        retries=args.retries,
     )

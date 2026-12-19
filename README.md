@@ -122,6 +122,16 @@ parameters (`utm_*`, `fbclid`, `gclid`, and related click IDs). Other query
 parameters are preserved in their original order and encoding because they
 may select different page content.
 
+Crawler safety defaults are a 200-page limit, link depth 5 (seeds are depth 0),
+5 MiB per streamed response, a 1-second per-host delay, a 10-second request timeout,
+and 2 retries (maximum 5) for transient network failures and server errors.
+Responses are read in chunks and oversized HTML pages are skipped; oversized
+`robots.txt` files are denied. Retry
+backoff is exponential and capped at 8 seconds; robots denials and other 4xx
+responses are not retried. Override these values with `--max`, `--max-depth`,
+`--max-response-bytes`, `--politeness-delay`, `--request-timeout`, and
+`--retries`.
+
 ### Option B: End-to-end pipeline
 
 ```bash
