@@ -32,7 +32,7 @@ Build a small search engine for a few hundred thousand pages across multiple sit
 - [x] Apply allowlist checks to discovered links and redirect destinations.
 - [x] Normalize URL scheme/host casing, fragments, and default ports before deduplication.
 - [x] Remove known tracking parameters while preserving other query parameters and their original order.
-- [x] Preserve breadth-first traversal with `collections.deque`, deduplicate queued/visited URLs, and refetch known pages so they can contribute newly discovered links.
+- [x] Persist normalized URLs once in the MySQL frontier and follow newly discovered links within the configured depth.
 - [x] Keep `robots.txt` checks and per-domain politeness delays.
 - [x] Make crawl delays/timeouts configurable and add bounded retries for transient request failures.
 - [x] Keep the existing page-count and content-type limits.
@@ -49,12 +49,12 @@ Build a small search engine for a few hundred thousand pages across multiple sit
 
 ## Phase 3 - Persistent frontier and continuous crawling
 
-- [ ] Add a persistent URL frontier in MySQL with normalized URL, host, discovery source, status, attempt count, `next_crawl_at`, and lease/lock expiry.
-- [ ] Enqueue seeds and allowlisted discovered links; claim due URLs safely so concurrent workers do not crawl the same URL.
+- [x] Add a persistent MySQL frontier with normalized URL, host, discovery source, status, attempt count, `next_crawl_at`, and lease expiry.
+- [x] Enqueue seeds and allowlisted discovered links; atomically lease due URLs so concurrent workers do not claim the same row.
 - [ ] Schedule work per host and persist politeness state across process restarts.
 - [ ] Store ETag, Last-Modified, content hash, last status, and recrawl time; use conditional requests and skip unchanged page/index work.
 - [ ] Revisit pages using `next_crawl_at`, with bounded exponential backoff for transient failures and appropriate handling for permanent failures.
-- [ ] Add a bounded worker/job command that drains due frontier work and can be run manually or by macOS `launchd`; keep scheduling separate from the crawler implementation.
+- [x] Add a bounded crawler worker command that drains due frontier work and can be run manually or by macOS `launchd`; keep scheduling separate from the crawler implementation.
 - [ ] Expose crawl status and metrics (queued, due, leased, success/failure, last crawl) so the job can be monitored.
 
 ## Phase 4 - Incremental indexing with stale-but-consistent search

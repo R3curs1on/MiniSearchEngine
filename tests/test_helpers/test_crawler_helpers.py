@@ -82,6 +82,11 @@ class CrawlerHelperTests(unittest.TestCase):
         self.assertIsNone(normalize_url("mailto:hello@example.org"))
         self.assertIsNone(normalize_url("https://[::1"))
 
+    def test_normalize_url_rejects_urls_too_long_for_mysql_storage(self):
+        long_url = "https://example.org/" + "a" * crawler.MAX_URL_LENGTH
+
+        self.assertIsNone(normalize_url(long_url))
+
     def test_normalize_url_removes_tracking_parameters_only(self):
         self.assertEqual(
             normalize_url(
@@ -173,6 +178,14 @@ class CrawlerHelperTests(unittest.TestCase):
         sleep.assert_called_once_with(2.0)
 
     def test_crawl_does_not_follow_links_beyond_max_depth(self):
+        frontier_item = {
+            "id": 1,
+            "url_hash": "root",
+            "url": "https://example.org/",
+            "depth": 0,
+            "attempt_count": 1,
+            "lease_token": "lease",
+        }
         page = Mock(
             status_code=200,
             headers={"Content-Type": "text/html"},
@@ -188,6 +201,9 @@ class CrawlerHelperTests(unittest.TestCase):
 
         with (
             patch("crawler.get_db", return_value=Mock()),
+            patch("crawler.enqueue_frontier_urls") as enqueue,
+            patch("crawler.claim_next_url", side_effect=[frontier_item, None]),
+            patch("crawler.finish_frontier_url"),
             patch("crawler.can_fetch", return_value=True),
             patch("crawler.requests.get", return_value=page) as get,
         ):
@@ -200,6 +216,8 @@ class CrawlerHelperTests(unittest.TestCase):
             )
 
         get.assert_called_once()
+        self.assertEqual(enqueue.call_count, 1)
+
 
     def test_robots_http_statuses_map_to_expected_access_rules(self):
         for status, expected in ((403, False), (404, True)):
@@ -246,6 +264,24 @@ class CrawlerHelperTests(unittest.TestCase):
             ),
         }
         requested_urls = []
+        frontier_items = [
+            {
+                "id": index,
+                "url_hash": url,
+                "url": url,
+                "depth": 0 if url.endswith("/") else 1,
+                "attempt_count": 1,
+                "lease_token": str(index),
+            }
+            for index, url in enumerate(
+                [
+                    "https://example.org/",
+                    "https://another.test/",
+                    "https://another.test/page",
+                ],
+                1,
+            )
+        ]
 
         def response_for(url, **_kwargs):
             requested_urls.append(url)
@@ -264,6 +300,9 @@ class CrawlerHelperTests(unittest.TestCase):
 
         with (
             patch("crawler.get_db", return_value=connection),
+            patch("crawler.enqueue_frontier_urls") as enqueue,
+            patch("crawler.claim_next_url", side_effect=frontier_items + [None]),
+            patch("crawler.finish_frontier_url"),
             patch("crawler.can_fetch", return_value=True),
             patch("crawler.requests.get", side_effect=response_for),
         ):
@@ -282,9 +321,24 @@ class CrawlerHelperTests(unittest.TestCase):
                 "https://another.test/page",
             ],
         )
+        self.assertEqual(enqueue.call_count, 4)
+        self.assertEqual(
+            enqueue.call_args_list[0].args[1],
+            ["https://example.org/", "https://another.test/"],
+        )
+        discovered_urls = enqueue.call_args_list[1].args[1]
+        self.assertEqual(discovered_urls, ["https://another.test/page"])
 
     def test_crawl_does_not_follow_redirect_outside_allowlist(self):
         connection = Mock()
+        frontier_item = {
+            "id": 1,
+            "url_hash": "root",
+            "url": "https://example.org/",
+            "depth": 0,
+            "attempt_count": 1,
+            "lease_token": "lease",
+        }
         redirect_response = Mock(
             status_code=302,
             headers={"Location": "https://outside.test/page"},
@@ -294,6 +348,9 @@ class CrawlerHelperTests(unittest.TestCase):
 
         with (
             patch("crawler.get_db", return_value=connection),
+            patch("crawler.enqueue_frontier_urls") as enqueue,
+            patch("crawler.claim_next_url", side_effect=[frontier_item, None]),
+            patch("crawler.finish_frontier_url"),
             patch("crawler.can_fetch", return_value=True),
             patch("crawler.requests.get", return_value=redirect_response) as get,
         ):
@@ -304,6 +361,107 @@ class CrawlerHelperTests(unittest.TestCase):
             )
 
         get.assert_called_once()
+        enqueue.assert_called_once_with(connection, ["https://example.org/"])
+
+    def test_claim_next_url_returns_none_when_no_frontier_row_is_due(self):
+        connection = Mock()
+        cursor = connection.cursor.return_value
+        cursor.rowcount = 0
+
+        result = crawler.claim_next_url(connection)
+
+        self.assertIsNone(result)
+        connection.commit.assert_called_once()
+        cursor.execute.assert_called_once()
+        self.assertIn("lease_expires_at <= CURRENT_TIMESTAMP", cursor.execute.call_args.args[0])
+
+    def test_enqueue_frontier_urls_normalizes_urls_and_records_discovery(self):
+        connection = Mock()
+
+        crawler.enqueue_frontier_urls(
+            connection,
+            ["HTTPS://Example.org/page#section?ignored=fragment"],
+            discovered_from="https://example.org/",
+            depth=2,
+        )
+
+        rows = connection.cursor.return_value.executemany.call_args.args[1]
+        self.assertEqual(
+            rows,
+            [(
+                crawler.url_hash("https://example.org/page"),
+                "https://example.org/page",
+                "example.org",
+                2,
+                "https://example.org/",
+            )],
+        )
+        connection.commit.assert_called_once()
+
+    def test_claim_next_url_returns_the_row_owned_by_its_lease_token(self):
+        connection = Mock()
+        cursor = connection.cursor.return_value
+        cursor.rowcount = 1
+        item = {"id": 7, "url": "https://example.org/", "lease_token": "token"}
+        cursor.fetchone.return_value = item
+
+        with patch("crawler.uuid.uuid4") as uuid4:
+            uuid4.return_value.hex = "token"
+            result = crawler.claim_next_url(connection, lease_seconds=45)
+
+        self.assertIs(result, item)
+        self.assertTrue(connection.cursor.call_args.kwargs["dictionary"])
+        self.assertEqual(cursor.execute.call_count, 2)
+        self.assertEqual(cursor.execute.call_args_list[0].args[1], ("token", 45))
+        self.assertEqual(cursor.execute.call_args_list[1].args[1], ("token",))
+        connection.commit.assert_called_once()
+
+    def test_finish_frontier_url_requires_the_current_lease_owner(self):
+        connection = Mock()
+        item = {"id": 7, "url": "https://example.org/", "lease_token": "token"}
+        cursor = connection.cursor.return_value
+        cursor.rowcount = 1
+
+        crawler.finish_frontier_url(connection, item, "done")
+
+        self.assertEqual(
+            cursor.execute.call_args.args[1],
+            ("done", 7, "token"),
+        )
+        connection.commit.assert_called_once()
+
+    def test_crawl_processes_only_the_requested_frontier_batch(self):
+        connection = Mock()
+        items = [
+            {
+                "id": index,
+                "url_hash": str(index),
+                "url": f"https://example.org/{index}",
+                "depth": 0,
+                "attempt_count": 1,
+                "lease_token": str(index),
+            }
+            for index in range(2)
+        ]
+        response = Mock(status_code=404, headers={}, is_redirect=False, is_permanent_redirect=False)
+
+        with (
+            patch("crawler.get_db", return_value=connection),
+            patch("crawler.enqueue_frontier_urls"),
+            patch("crawler.claim_next_url", side_effect=items) as claim,
+            patch("crawler.finish_frontier_url"),
+            patch("crawler.can_fetch", return_value=True),
+            patch("crawler.requests.get", return_value=response),
+        ):
+            crawl(
+                seed_urls=["https://example.org/"],
+                allowed_domains={"example.org"},
+                max_pages=2,
+                politeness_delay=0,
+            )
+
+        self.assertEqual(claim.call_count, 2)
+        self.assertEqual(connection.close.call_count, 2)
 
     def test_wikipedia_text_prefers_main_content(self):
         html = """

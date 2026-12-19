@@ -1,4 +1,4 @@
-"""BFS web crawler that stores pages, crawl logs, and link edges in MySQL."""
+"""Breadth-first web crawler backed by a persistent MySQL frontier."""
 
 import argparse
 import hashlib
@@ -6,7 +6,7 @@ import logging
 import os
 import re
 import time
-from collections import deque
+import uuid
 from urllib.parse import unquote_plus, urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 
@@ -27,6 +27,8 @@ MAX_RETRIES = 5
 RETRY_BACKOFF_SECONDS = 0.5
 MAX_RETRY_BACKOFF_SECONDS = 8.0
 RESPONSE_CHUNK_SIZE = 8192
+FRONTIER_LEASE_SECONDS = 300
+FRONTIER_FINAL_STATUSES = {"done", "failed", "blocked", "skipped"}
 DEFAULT_USER_AGENT = os.getenv("CRAWLER_USER_AGENT", "MiniIndexer/1.0 (+https://localhost/mini-search)")
 USER_AGENT = DEFAULT_USER_AGENT
 MAX_URL_LENGTH = 2000
@@ -88,6 +90,28 @@ def setup_db():
         )
         """
     )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS crawl_frontier (
+            id BIGINT PRIMARY KEY AUTO_INCREMENT,
+            url_hash CHAR(64) NOT NULL,
+            url VARCHAR(2000) NOT NULL,
+            host VARCHAR(253) NOT NULL,
+            depth INT NOT NULL DEFAULT 0,
+            discovered_from VARCHAR(2000),
+            status VARCHAR(16) NOT NULL DEFAULT 'queued',
+            attempt_count INT NOT NULL DEFAULT 0,
+            next_crawl_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            lease_token CHAR(32),
+            lease_expires_at TIMESTAMP NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            UNIQUE KEY uq_frontier_url_hash (url_hash),
+            UNIQUE KEY uq_frontier_lease_token (lease_token),
+            KEY idx_frontier_due (status, next_crawl_at, lease_expires_at)
+        )
+        """
+    )
 
     conn.commit()
     cursor.close()
@@ -101,9 +125,124 @@ def reset_crawl_tables():
     cursor.execute("DELETE FROM crawl_edges")
     cursor.execute("DELETE FROM crawl_log")
     cursor.execute("DELETE FROM pages")
+    cursor.execute("DELETE FROM crawl_frontier")
     conn.commit()
     cursor.close()
     conn.close()
+
+
+def enqueue_frontier_urls(conn, urls, discovered_from=None, depth=0):
+    """Insert normalized URLs once, lowering depth for URLs not yet claimed."""
+    if depth < 0:
+        raise ValueError("depth cannot be negative.")
+
+    rows = []
+    for url in urls:
+        normalized_url = normalize_url(url)
+        if not normalized_url:
+            raise ValueError(f"Invalid frontier URL: {url!r}")
+
+        host = urlparse(normalized_url).hostname
+        rows.append((
+            url_hash(normalized_url),
+            normalized_url,
+            host,
+            depth,
+            discovered_from,
+        ))
+
+    if not rows:
+        return
+
+    cursor = conn.cursor()
+    try:
+        cursor.executemany(
+            """
+            INSERT INTO crawl_frontier
+                (url_hash, url, host, depth, discovered_from)
+            VALUES (%s, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE
+                depth = IF(status = 'queued', LEAST(depth, VALUES(depth)), depth)
+            """,
+            rows,
+        )
+        conn.commit()
+    finally:
+        cursor.close()
+
+
+def claim_next_url(conn, lease_seconds=FRONTIER_LEASE_SECONDS):
+    """Atomically lease the next due URL, or return None when the queue is empty."""
+    if lease_seconds < 1:
+        raise ValueError("lease_seconds must be greater than zero.")
+
+    lease_token = uuid.uuid4().hex
+    cursor = conn.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            """
+            UPDATE crawl_frontier
+            SET status = 'leased',
+                attempt_count = attempt_count + 1,
+                lease_token = %s,
+                lease_expires_at = TIMESTAMPADD(SECOND, %s, CURRENT_TIMESTAMP)
+            WHERE (status = 'queued' AND next_crawl_at <= CURRENT_TIMESTAMP)
+               OR (status = 'leased' AND lease_expires_at <= CURRENT_TIMESTAMP)
+            ORDER BY next_crawl_at, id
+            LIMIT 1
+            """,
+            (lease_token, lease_seconds),
+        )
+        if cursor.rowcount == 0:
+            conn.commit()
+            return None
+
+        cursor.execute(
+            """
+            SELECT id, url_hash, url, depth, attempt_count, lease_token
+            FROM crawl_frontier
+            WHERE lease_token = %s
+            """,
+            (lease_token,),
+        )
+        item = cursor.fetchone()
+        if item is None:
+            raise RuntimeError("Claimed frontier URL could not be read back.")
+
+        conn.commit()
+        return item
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cursor.close()
+
+
+def finish_frontier_url(conn, item, status):
+    """Finish a lease only if this worker still owns its token."""
+    if status not in FRONTIER_FINAL_STATUSES:
+        raise ValueError(f"Invalid final frontier status: {status!r}")
+
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """
+            UPDATE crawl_frontier
+            SET status = %s, lease_token = NULL, lease_expires_at = NULL
+            WHERE id = %s AND status = 'leased' AND lease_token = %s
+            """,
+            (status, item["id"], item["lease_token"]),
+        )
+        if cursor.rowcount != 1:
+            raise RuntimeError(
+                f"Frontier lease for {item['url']} expired or is no longer owned."
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cursor.close()
 
 
 def save_page(conn, url, title, text):
@@ -422,12 +561,13 @@ def normalize_url(url):
             continue
         query_parts.append(parameter)
 
-    return parsed._replace(
+    normalized_url = parsed._replace(
         scheme=scheme,
         netloc=hostname,
         query="&".join(query_parts),
         fragment="",
     ).geturl()
+    return normalized_url if len(normalized_url) <= MAX_URL_LENGTH else None
 
 
 def normalize_allowed_domains(domains):
@@ -481,7 +621,7 @@ def crawl(
     request_timeout=REQUEST_TIMEOUT,
     retries=DEFAULT_RETRIES,
 ):
-    """Crawl pages breadth-first and persist pages, logs, and link edges."""
+    """Enqueue seeds and process a bounded number of URLs from MySQL."""
     if max_depth < 0:
         raise ValueError("max_depth cannot be negative.")
     if max_response_bytes < 1:
@@ -525,95 +665,120 @@ def crawl(
     conn = get_db()
     log.info("Using User-Agent: %s", user_agent)
 
-    queue = deque((url, 0) for url in dict.fromkeys(normalized_seeds))
-    queued = {url for url, _ in queue}
-    visited = set()
     domain_ts = {}
-    count = 0
+    processed = 0
+    saved_pages = 0
 
-    while queue and count < max_pages:
-        url, depth = queue.popleft()
-        queued.discard(url)
-        if url in visited:
-            continue
-        visited.add(url)
+    try:
+        enqueue_frontier_urls(conn, normalized_seeds)
+        while processed < max_pages:
+            item = claim_next_url(conn)
+            if item is None:
+                break
 
-        if not can_fetch(
-            url,
-            user_agent,
-            request_timeout=request_timeout,
-            retries=retries,
-            politeness_delay=politeness_delay,
-            domain_timestamps=domain_ts,
-            max_response_bytes=max_response_bytes,
-        ):
-            log.info("Skipping %s because robots.txt disallows it for %s", url, user_agent)
-            log_crawl(conn, url, 403)
-            continue
+            processed += 1
+            url = item["url"]
+            depth = item["depth"]
+            log.info("[%s/%s] %s", processed, max_pages, url)
 
-        try:
-            log.info("[%s/%s] %s", count + 1, max_pages, url)
-            response, body = fetch_response(
+            if not host_is_allowed(url, allowed_domains):
+                log.info("Blocking %s because its host is not allowlisted", url)
+                log_crawl(conn, url, 403)
+                finish_frontier_url(conn, item, "blocked")
+                continue
+
+            if not can_fetch(
                 url,
-                user_agent=user_agent,
-                timeout=request_timeout,
+                user_agent,
+                request_timeout=request_timeout,
                 retries=retries,
                 politeness_delay=politeness_delay,
                 domain_timestamps=domain_ts,
                 max_response_bytes=max_response_bytes,
-                allow_redirects=False,
-            )
-        except requests.exceptions.RequestException as exc:
-            log.warning("Failed %s after %s attempts: %s", url, retries + 1, exc)
-            log_crawl(conn, url, 0)
-            continue
-
-        try:
-            log_crawl(conn, url, response.status_code)
-
-            if response.is_redirect or response.is_permanent_redirect:
-                location = response.headers.get("Location")
-                redirect_url = normalize_url(urljoin(url, location)) if location else None
-                if redirect_url and host_is_allowed(redirect_url, allowed_domains):
-                    if redirect_url not in visited and redirect_url not in queued:
-                        queue.append((redirect_url, depth))
-                        queued.add(redirect_url)
+            ):
+                log.info("Skipping %s because robots.txt disallows it for %s", url, user_agent)
+                log_crawl(conn, url, 403)
+                finish_frontier_url(conn, item, "blocked")
                 continue
 
-            if response.status_code != 200:
-                continue
-            if "text/html" not in response.headers.get("Content-Type", "").lower():
-                continue
-            if body is None:
-                log.info(
-                    "Skipping %s because its response exceeds the %s-byte limit",
+            try:
+                response, body = fetch_response(
                     url,
-                    max_response_bytes,
+                    user_agent=user_agent,
+                    timeout=request_timeout,
+                    retries=retries,
+                    politeness_delay=politeness_delay,
+                    domain_timestamps=domain_ts,
+                    max_response_bytes=max_response_bytes,
+                    allow_redirects=False,
                 )
+            except requests.exceptions.RequestException as exc:
+                log.warning("Failed %s after %s attempts: %s", url, retries + 1, exc)
+                log_crawl(conn, url, 0)
+                finish_frontier_url(conn, item, "failed")
                 continue
 
-            soup = BeautifulSoup(body, "lxml")
-            title = extract_title(soup, url, url)
-            text = extract_text(soup, url)
+            try:
+                log_crawl(conn, url, response.status_code)
 
-            if len(text) < 100:
-                continue
+                if response.is_redirect or response.is_permanent_redirect:
+                    location = response.headers.get("Location")
+                    redirect_url = normalize_url(urljoin(url, location)) if location else None
+                    if redirect_url and host_is_allowed(redirect_url, allowed_domains):
+                        enqueue_frontier_urls(
+                            conn,
+                            [redirect_url],
+                            discovered_from=url,
+                            depth=depth,
+                        )
+                    finish_frontier_url(conn, item, "done")
+                    continue
 
-            save_page(conn, url, title, text)
-            links = allowed_domain_links(url, soup, allowed_domains)
-            save_edges(conn, url, links)
-            count += 1
+                if response.status_code != 200:
+                    finish_frontier_url(conn, item, "failed")
+                    continue
+                if "text/html" not in response.headers.get("Content-Type", "").lower():
+                    finish_frontier_url(conn, item, "skipped")
+                    continue
+                if body is None:
+                    log.info(
+                        "Skipping %s because its response exceeds the %s-byte limit",
+                        url,
+                        max_response_bytes,
+                    )
+                    finish_frontier_url(conn, item, "skipped")
+                    continue
 
-            if depth < max_depth:
-                for link in links:
-                    if link not in visited and link not in queued:
-                        queue.append((link, depth + 1))
-                        queued.add(link)
-        finally:
-            response.close()
+                soup = BeautifulSoup(body, "lxml")
+                title = extract_title(soup, url, url)
+                text = extract_text(soup, url)
 
-    log.info("Done. Crawled %s pages.", count)
-    conn.close()
+                if len(text) < 100:
+                    finish_frontier_url(conn, item, "skipped")
+                    continue
+
+                save_page(conn, url, title, text)
+                links = allowed_domain_links(url, soup, allowed_domains)
+                save_edges(conn, url, links)
+                if depth < max_depth:
+                    enqueue_frontier_urls(
+                        conn,
+                        links,
+                        discovered_from=url,
+                        depth=depth + 1,
+                    )
+                finish_frontier_url(conn, item, "done")
+                saved_pages += 1
+            finally:
+                response.close()
+    finally:
+        conn.close()
+
+    log.info(
+        "Done. Processed %s frontier URLs and saved %s pages.",
+        processed,
+        saved_pages,
+    )
 
 
 if __name__ == "__main__":
@@ -632,7 +797,12 @@ if __name__ == "__main__":
             "Subdomains are included. Defaults to the seed hostnames."
         ),
     )
-    parser.add_argument("--max", type=int, default=200, help="Max pages to crawl")
+    parser.add_argument(
+        "--max",
+        type=int,
+        default=200,
+        help="Maximum frontier URLs to process in this run",
+    )
     parser.add_argument(
         "--max-depth",
         type=int,

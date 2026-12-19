@@ -21,7 +21,7 @@ This repository is designed like a production deliverable rather than a classroo
 ## Architecture
 
 ```text
-scripts/python/crawler.py   ->  MySQL pages + crawl_log + crawl_edges
+scripts/python/crawler.py   ->  MySQL crawl_frontier + pages + crawl_log + crawl_edges
 scripts/python/indexer.py   ->  MySQL terms + postings + page_rank + index_meta
 backend/server.js           ->  Express API + static UI
 public/index.html           ->  Search interface
@@ -115,22 +115,39 @@ python3 scripts/python/crawler.py \
   --max 120
 ```
 
-Allowed domains include their subdomains. If `--allow-domain` is omitted, only the seed hostnames are allowed. Existing pages are fetched again so their current links can be discovered; the persistent frontier and scheduled recrawling are planned separately.
+Allowed domains include their subdomains. If `--allow-domain` is omitted, only the seed hostnames are allowed. New URLs and allowlisted links are saved in MySQL, so queued work survives process restarts. Re-running with the same seeds resumes queued work; completed URLs are not automatically recrawled yet.
 
 URL normalization removes fragments, default ports, and known tracking
 parameters (`utm_*`, `fbclid`, `gclid`, and related click IDs). Other query
 parameters are preserved in their original order and encoding because they
-may select different page content.
+may select different page content. URLs longer than 2,000 characters are
+rejected to fit the persistent URL store.
 
 Crawler safety defaults are a 200-page limit, link depth 5 (seeds are depth 0),
 5 MiB per streamed response, a 1-second per-host delay, a 10-second request timeout,
 and 2 retries (maximum 5) for transient network failures and server errors.
-Responses are read in chunks and oversized HTML pages are skipped; oversized
+`--max` limits the number of frontier URLs processed, including failed or
+skipped URLs, rather than only successful pages. Responses are read in chunks
+and oversized HTML pages are skipped; oversized
 `robots.txt` files are denied. Retry
 backoff is exponential and capped at 8 seconds; robots denials and other 4xx
 responses are not retried. Override these values with `--max`, `--max-depth`,
 `--max-response-bytes`, `--politeness-delay`, `--request-timeout`, and
 `--retries`.
+
+### Persistent crawl frontier
+
+The crawler creates a `crawl_frontier` table with one row per normalized URL:
+URL hash, URL, host, depth, discovery source, status, attempt count,
+`next_crawl_at`, and lease token/expiry. A worker claims one due row at a time
+with an atomic MySQL update. If a worker exits while holding a row, another run
+can reclaim it after the five-minute lease expires. This is at-least-once
+processing: a crash after saving a page but before finishing its lease may
+fetch that URL again. Page and graph writes remain safe to repeat.
+
+Per-host delays are enforced by each crawler process. Coordinating those delays
+between multiple simultaneous processes, scheduled recrawling, and crawl
+metrics are not implemented yet.
 
 ### Option B: End-to-end pipeline
 
