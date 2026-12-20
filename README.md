@@ -259,6 +259,8 @@ At query time, the API loads the active vectors into an in-memory
 and fuses the top 100 BM25 and semantic page rankings with reciprocal rank
 fusion. Multiple matching passages from one page count only once. The existing
 BM25 search remains unchanged unless `mode=hybrid` is requested.
+If model initialization fails, the failed promise is cleared so a later
+request can retry; detailed initialization errors are written to the API log.
 
 For the current 120-page corpus, the build produced 6,174 passages and about
 9.0 MiB of raw vector data, before MySQL and HNSW overhead. This keeps
@@ -277,10 +279,10 @@ python scripts/python/evaluate_search.py evaluate data/search-known-item-v2.json
 The automatic known-article benchmark is still only a retrieval smoke test,
 not a human relevance judgment.
 
-**Evaluation status:** the local embedding build and a direct HNSW retrieval
-smoke test have passed. The full `/search` hybrid API check and the BM25-versus-
-hybrid comparison have not been run yet, so there is no evidence that hybrid
-ranking improves quality. The benchmark task remains open in `ToDo.md`.
+**Evaluation status:** local index building, direct HNSW retrieval, and BM25
+and hybrid API smoke tests have passed. The fixed v2 BM25-versus-hybrid
+benchmark has not been run, so there is no evidence that hybrid ranking
+improves quality. The benchmark task remains open in `ToDo.md`.
 
 This choice avoids adding a vector service or migrating the current local
 MariaDB setup, which does not provide the needed cosine-distance search. The

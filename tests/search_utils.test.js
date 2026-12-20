@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const { chunkPage } = require("../scripts/node/build_embeddings");
 const {
   VECTOR_DIMENSIONS,
+  createRetryableLoader,
   vectorFromBuffer,
   vectorToBuffer,
 } = require("../backend/semantic_search");
@@ -101,4 +102,19 @@ test("embedding BLOBs round-trip 384 float32 values in little-endian order", () 
   assert.equal(buffer.byteLength, VECTOR_DIMENSIONS * 4);
   assert.deepEqual(vectorFromBuffer(buffer), Array.from(Float32Array.from(vector)));
   assert.throws(() => vectorFromBuffer(Buffer.alloc(4)), /invalid byte length/);
+});
+
+test("model loader retries after a transient initialization failure", async () => {
+  let attempts = 0;
+  const extractor = { ready: true };
+  const getExtractor = createRetryableLoader(async () => {
+    attempts += 1;
+    if (attempts === 1) throw new Error("fetch failed");
+    return extractor;
+  });
+
+  await assert.rejects(getExtractor(), /fetch failed/);
+  assert.equal(await getExtractor(), extractor);
+  assert.equal(await getExtractor(), extractor);
+  assert.equal(attempts, 2);
 });

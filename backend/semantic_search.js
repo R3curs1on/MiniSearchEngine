@@ -6,19 +6,30 @@ const MODEL_REVISION = "aff7a1dc4e8a1ea593e6ea21e95c22ef0a25966f";
 const VECTOR_DIMENSIONS = 384;
 const MAX_SEMANTIC_CANDIDATES = 100;
 
-let extractorPromise;
 let cachedIndex;
 let pendingIndexLoad;
 
-async function getExtractor() {
-  if (!extractorPromise) {
-    extractorPromise = pipeline("feature-extraction", MODEL_NAME, {
-      revision: MODEL_REVISION,
-      dtype: "fp32",
-    });
-  }
-  return extractorPromise;
+function createRetryableLoader(load) {
+  let promise;
+  return function loadOnce() {
+    if (!promise) {
+      promise = Promise.resolve()
+        .then(load)
+        .catch((error) => {
+          promise = null;
+          throw error;
+        });
+    }
+    return promise;
+  };
 }
+
+const getExtractor = createRetryableLoader(() =>
+  pipeline("feature-extraction", MODEL_NAME, {
+    revision: MODEL_REVISION,
+    dtype: "fp32",
+  })
+);
 
 async function embedTexts(texts) {
   if (!Array.isArray(texts) || texts.length === 0) {
@@ -169,6 +180,7 @@ module.exports = {
   MODEL_NAME,
   MODEL_REVISION,
   VECTOR_DIMENSIONS,
+  createRetryableLoader,
   embedTexts,
   vectorFromBuffer,
   vectorToBuffer,

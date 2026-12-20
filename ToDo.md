@@ -91,7 +91,9 @@ Build a small search engine for a few hundred thousand pages across multiple sit
 - [x] Build local passage embeddings with model/revision metadata and an atomically published MySQL generation.
 - [x] Add optional hybrid search by combining BM25 and semantic page rankings with reciprocal rank fusion.
 - [x] Document that embeddings must be manually rebuilt after page content changes; the scheduled crawl/index job does not refresh them.
-- [ ] Run API smoke tests for BM25/hybrid modes and compare both against the fixed v2 benchmark; record results without claiming relevance gains until measured.
+- [x] Verify BM25 and hybrid API modes return results with the current semantic index.
+- [ ] Verify invalid-mode and missing-semantic-index API errors.
+- [ ] Compare BM25 and hybrid against the fixed v2 benchmark; record results without claiming relevance gains until measured.
 - [ ] Add RAG last: answer from retrieved passages, cite source pages/passages, and state when sources do not support an answer.
 
 ## Infrastructure decision rule

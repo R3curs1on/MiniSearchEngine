@@ -456,7 +456,7 @@ app.get("/search", async (req, res) => {
         diagnostics.semantic_model = MODEL_NAME;
         diagnostics.semantic_candidates = total;
       } catch (error) {
-        console.error("Hybrid search is unavailable:", error.message);
+        console.error("Hybrid search is unavailable:", error);
         return res.status(503).json({
           error: "semantic_search_unavailable",
           message: "Hybrid search is unavailable; build the local semantic index and try again.",

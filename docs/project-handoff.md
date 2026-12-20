@@ -12,9 +12,10 @@ that should be preserved.
 - Completed and pushed batches: 1–4
 - Current batch: 5, local embeddings and hybrid retrieval
 - Batch 5 status: implementation, index build, unit tests, and direct semantic
-  retrieval smoke test are complete. Full HTTP API smoke tests and fixed
-  benchmark comparison are not complete. The current Batch 5 commit is
-  explicitly partial; do not claim hybrid ranking improves search quality yet.
+  retrieval smoke test are complete. BM25 and hybrid HTTP smoke tests also
+  pass after fixing model-loader retry behavior. The fixed benchmark
+  comparison is still not complete. Batch 5 remains partial; do not claim
+  hybrid ranking improves search quality yet.
 - Next batches: 6, grounded cited-answer endpoint; then 7, end-to-end demo and
   final documentation.
 
@@ -141,13 +142,15 @@ crawl/index job does not start another API server.
   embedding dimensions and stored model metadata, serializes vectors as
   little-endian float32 BLOBs, and builds/searches an in-memory cosine HNSW
   index. Its generation-aware cache avoids an older pending load overwriting
-  a newer generation.
+  a newer generation. A failed model initialization now clears its cached
+  promise so a later API request can retry.
 - `backend/search_utils.js` adds reciprocal rank fusion (RRF), deduplicating
   repeated semantic passages from the same page.
 - `backend/server.js` accepts `mode=bm25` (default) or `mode=hybrid`. Hybrid
   combines up to 100 BM25 pages and 100 semantic pages. Semantic-only pages
   are included. Invalid modes return 400; unavailable/missing semantic index
-  returns 503 rather than silently falling back to BM25.
+  returns 503 rather than silently falling back to BM25. Hybrid errors log the
+  error object so its underlying cause is visible.
 - `npm run semantic-index` builds or refreshes the local passage index.
 - README documents setup, resource tradeoffs, no-upload behavior, and the
   manual rebuild requirement.
@@ -159,20 +162,32 @@ crawl/index job does not start another API server.
 - Raw vector data is approximately 9.0 MiB before MySQL/HNSW overhead.
 - A direct local semantic query returned valid nearest passages.
 - `PATH=".venv/bin:$PATH" npm test` passed: 9 JavaScript tests and 41 Python
-  tests.
+  tests before the retry fix. After the retry regression test was added, 10
+  JavaScript and 41 Python tests passed.
 - `node --check` passed for the changed JavaScript implementation files;
   `git diff --check` passed.
+- The first `npm run semantic-index` attempt reported only `fetch failed`.
+  A synthetic local embedding succeeded, and rerunning the builder published
+  6,174 passages; a subsequent direct query returned 3 passages from 2 pages.
+- Root cause of repeated API failures: `getExtractor()` memoized its first
+  rejected model-loading promise permanently. Thus one transient model-fetch
+  failure made every later hybrid request in that API process fail with the
+  same rejection. The precise underlying fetch cause was not logged. The
+  loader now clears the promise on rejection; a regression test verifies the
+  next call retries and later successful calls are cached.
+- Started a temporary API on port 3002 with the fixed code. `/search` returned
+  5 BM25 results and 5 hybrid results for `machine learning`; the hybrid
+  response included model name and RRF/BM25/semantic-rank signals. The
+  temporary server was stopped afterward.
 
 ### Not yet verified / partial
 
-- The running `/search` HTTP endpoint was not exercised for BM25, hybrid,
-  invalid mode, or missing-index behavior. An attempt to make local HTTP
-  checks was denied; do not retry by switching to another HTTP client without
-  user approval.
+- Invalid-mode and missing-semantic-index responses have not been retested
+  after the fix.
 - The fixed v2 benchmark has **not** been run in both modes. No comparative
   quality claim is supported yet.
-- `ToDo.md` correctly leaves the API smoke tests and hybrid-versus-BM25
-  comparison unchecked.
+- `ToDo.md` marks BM25/hybrid endpoint smoke tests done and leaves API error
+  cases and the hybrid-versus-BM25 benchmark unchecked.
 - Semantic vectors are not automatically refreshed by `crawl-index`; run
   `npm run semantic-index` manually after page content changes.
 
@@ -217,12 +232,13 @@ benchmark v1 or regenerate v2 when comparing modes.
 
 ### Batch 5 follow-up
 
-1. With permission to make local API requests, run the three endpoint checks
-   above; verify BM25 remains default, hybrid returns fused results, invalid
-   mode returns 400, and absent semantic metadata returns an explicit 503.
-2. Run the fixed v2 benchmark against BM25 and hybrid. Add measured results
+1. Restart the user's existing API process on port 3001 so it loads the
+   retry fix. Do not start a second server on an occupied port.
+2. Verify invalid mode returns 400 and absent semantic metadata returns an
+   explicit 503.
+3. Run the fixed v2 benchmark against BM25 and hybrid. Add measured results
    and limitations to README and `docs/search-quality-evaluation.md`.
-3. If hybrid is worse, do not claim an improvement; document what the metrics
+4. If hybrid is worse, do not claim an improvement; document what the metrics
    say and leave the retrieval design open for a later measured adjustment.
 
 ### Batch 6 — grounded answer endpoint
@@ -266,10 +282,11 @@ engineering includes:
 
 ## Git and working-tree note
 
-The completed work through Batch 4 is pushed to `origin/main`. Batch 5's
-implementation was committed and pushed as a **partial** batch in this
-checkpoint; its benchmark and HTTP integration checks remain open. No
-Copilot co-author trailer is used. Do not include the unrelated `.gitignore`
-modification in the Batch 5 commit. Before starting another batch, inspect
-`git status --short`, `git log --oneline -6`, and the remaining `ToDo.md`
-checkboxes.
+The completed work through Batch 4 and the partial Batch 5 implementation are
+pushed to `origin/main`. The follow-up fix for a cached rejected model-loader
+promise is committed separately as `Retry semantic model loading after fetch
+errors`. No Copilot co-author trailer is used. The hybrid-vs-BM25 benchmark
+and invalid-mode/missing-index API checks remain open. Do not include the
+unrelated `.gitignore` modification in any commit. Before starting another
+batch, inspect `git status --short`, `git log --oneline -6`, and the remaining
+`ToDo.md` checkboxes.
